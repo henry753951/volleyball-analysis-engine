@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.0.0+multitask-v2"
+    provider_build_id: str = "volleyball-analysis-engine/2.1.0+unified-v1"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     device: str = "cuda:0"

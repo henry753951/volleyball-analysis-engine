@@ -150,7 +150,11 @@ class UnifiedObservationProvider(VolleyballMultitaskObservationProvider):
         model = self.perception.load()
         self._schema_names = ("person", "ball", "court")
         self._action_names = self.perception.action_names
-        self._group_names = self.perception.group_names
+        # Keep the side prefix that stored results already use.
+        self._group_names = tuple(
+            name.replace("left_", "l_").replace("right_", "r_")
+            for name in self.perception.group_names
+        )
         self._sdk_version = "2.0"
         if self.warmup:
             blank = np.zeros((INPUT_HEIGHT, INPUT_WIDTH, 3), np.uint8)

@@ -1,6 +1,6 @@
 [project]
 name = "volleyball-analysis-engine"
-version = "0.9.0"
+version = "2.0.0"
 description = "Outbound AI worker for volleyball-monitoring-ai"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -90,6 +90,8 @@ select = ["ALL"]
 ignore = ["COM812", "CPY001", "D203", "D213", "PLR0913", "TC001", "TC002", "TC003"]
 
 [tool.ruff.lint.per-file-ignores]
+# The host-provided perception package is imported lazily and has no public inference API.
+"src/volleyball_analysis_engine/rally_scan.py" = ["PLC0415", "SLF001"]
 "tests/**/*.py" = ["D103", "FBT003", "PLR2004", "S101"]
 "src/volleyball_analysis_engine/artifacts.py" = ["C901", "EM101", "EM102", "TRY003"]
 "src/volleyball_analysis_engine/cli.py" = ["EM101", "EM102", "T201", "TRY003"]

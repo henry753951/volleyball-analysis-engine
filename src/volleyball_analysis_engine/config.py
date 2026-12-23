@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/0.9.0+multitask-v2"
+    provider_build_id: str = "volleyball-analysis-engine/2.0.0+multitask-v2"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     device: str = "cuda:0"
@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     reid_feature_enabled: bool = False
     reid_association_enabled: bool = False
     identity_preview_enabled: bool = False
+    rally_scan_enabled: bool = False
+    # Host-provided perception code and weights; never packaged with this repository.
+    rally_scan_root: Path = Path(".models/rally_scan")
+    rally_scan_batch_size: int = Field(default=8, ge=1, le=64)
     reid_feature_batch_size: int = Field(default=32, ge=1, le=256)
     reid_feature_candidate_frames: int = Field(default=60, ge=6, le=240)
     reid_feature_selected_frames: int = Field(default=6, ge=1, le=24)

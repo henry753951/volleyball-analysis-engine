@@ -31,6 +31,18 @@ prototype. Per-frame embeddings remain transient and are never written to the re
 also exports simultaneous-track cannot-links so a downstream match/roster identity service can
 consolidate clips without rewriting clip-local track IDs.
 
+## Rally scan
+
+`RALLY_SCAN` finds rally boundaries in continuous footage before any rally has been marked. It
+samples five frames per second, describes player motion, individual actions and the ball, and
+returns reviewable START/END proposals. It never decides winners, contacts or results.
+
+The capability is off by default because its perception code and weights are supplied by the host
+and must not be redistributed. Set `VOLLYAI_RALLY_SCAN_ENABLED=true` when
+`VOLLYAI_RALLY_SCAN_ROOT` contains `config.yml`, `source/`, `perception.pth` and
+`rally_classifier.npz`. The classifier file records the feature recipe it was trained for, and the
+worker refuses any other recipe.
+
 ## Repository layout
 
 The worker repository contains the inference SDK directly under `src/volleyball_sdk/`; the Docker

@@ -16,6 +16,7 @@ from volleyball_monitoring_ai import (
     ProviderWorkerClient,
     ProviderWorkerConfig,
     ProviderWorkHandler,
+    RallyScanJobRequest,
     ReidAssociationJobRequest,
     ReidFeatureJobRequest,
 )
@@ -26,6 +27,14 @@ from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_
 from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
 from .pipeline import AnalysisPipeline, PipelineConfig
+from .rally_scan import (
+    RECIPE as RALLY_SCAN_RECIPE,
+)
+from .rally_scan import (
+    RallyScanner,
+    SourceSegment,
+    build_rally_scan_artifact,
+)
 from .reid_association_job import (
     ReidAssociationInputs,
     build_reid_association_artifacts,
@@ -162,6 +171,19 @@ def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
                 "model_recipe_namespaces": ["identity-preview/animated-webp/v1"],
                 "hardware": {"accelerator": "ANY"},
                 "max_concurrency": settings.max_concurrency,
+            }
+        )
+    if settings.rally_scan_enabled:
+        work_capabilities.append(
+            {
+                "work_kind": "RALLY_SCAN",
+                "request_schema_versions": ["1.0.0"],
+                "result_schema_versions": ["1.0.0"],
+                "accepted_input_artifact_kinds": ["DVR_INIT_SEGMENT", "DVR_MEDIA_SEGMENT"],
+                "produced_artifact_kinds": ["RALLY_SCAN_RESULT"],
+                "model_recipe_namespaces": [RALLY_SCAN_RECIPE],
+                "hardware": {"accelerator": "CUDA"},
+                "max_concurrency": 1,
             }
         )
     return ProviderWorkCapabilities.model_validate(
@@ -532,7 +554,66 @@ async def run_provider_work_worker(settings: Settings) -> None:
         )
         await context.complete(result_schema_version="1.0.0", artifacts=list(result.artifacts))
 
+    rally_scanner = (
+        RallyScanner(
+            settings.rally_scan_root,
+            device=settings.device,
+            batch_size=settings.rally_scan_batch_size,
+        )
+        if settings.rally_scan_enabled
+        else None
+    )
+
+    async def handle_rally_scan(context: ProviderWorkContext) -> None:
+        if rally_scanner is None:
+            message = "rally scan handler was invoked while the capability is disabled"
+            raise RuntimeError(message)
+        request = RallyScanJobRequest.model_validate(context.work.request)
+        if request.provider_job_id != context.work.provider_job_id:
+            message = "provider rally scan request/job ID mismatch"
+            raise ValueError(message)
+        if request.recipe_namespace != RALLY_SCAN_RECIPE:
+            message = f"unsupported rally scan recipe {request.recipe_namespace}"
+            raise ValueError(message)
+        await context.report_progress(0.01, "downloading_rally_scan_media")
+        init_bytes: dict[str, bytes] = {}
+        sources: list[SourceSegment] = []
+        for segment in request.segments:
+            media = await context.download_artifact(
+                segment.media_artifact_id, filename=f"media-{segment.ordinal:04d}.bin"
+            )
+            initial = b""
+            if segment.init_artifact_id is not None:
+                if segment.init_artifact_id not in init_bytes:
+                    path = await context.download_artifact(
+                        segment.init_artifact_id, filename=f"init-{len(init_bytes):04d}.bin"
+                    )
+                    init_bytes[segment.init_artifact_id] = path.read_bytes()
+                initial = init_bytes[segment.init_artifact_id]
+            # An fMP4 fragment is only decodable behind its initialization segment.
+            playable = media.with_name(f"scan-{segment.ordinal:04d}.mp4")
+            await asyncio.to_thread(playable.write_bytes, initial + media.read_bytes())
+            media.unlink()
+            sources.append(
+                SourceSegment(playable, int(segment.capture_start_us), int(segment.capture_end_us))
+            )
+        loop = asyncio.get_running_loop()
+
+        def report(progress: float, stage: str) -> None:
+            asyncio.run_coroutine_threadsafe(context.report_progress(progress, stage), loop).result(
+                timeout=15
+            )
+
+        async with gpu_work_lock:
+            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        await context.complete(
+            result_schema_version="1.0.0",
+            artifacts=[build_rally_scan_artifact(request, rallies)],
+        )
+
     handlers: dict[ProviderWorkKind, ProviderWorkHandler] = {"ANALYSIS": handle_analysis}
+    if rally_scanner is not None:
+        handlers["RALLY_SCAN"] = handle_rally_scan
     if settings.reid_feature_enabled:
         handlers["REID_FEATURE_EXTRACTION"] = handle_reid_feature
     if settings.reid_association_enabled:

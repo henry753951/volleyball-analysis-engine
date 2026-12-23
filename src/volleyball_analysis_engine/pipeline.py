@@ -110,8 +110,6 @@ class _AnalysisExecution:
 class AnalysisPipeline:
     """Produce one contract-valid AnalysisData artifact for an incoming job."""
 
-    analysis_version = "volleyball-multitask-v2-contact-0.9.0"
-
     def __init__(
         self,
         provider: ObservationProvider,
@@ -120,6 +118,8 @@ class AnalysisPipeline:
         """Configure one reusable model-backed analysis pipeline."""
         self.provider = provider
         self.config = config or PipelineConfig()
+        self.model_name = str(getattr(provider, "source_name", "volleyball-multitask-v2"))
+        self.analysis_version = f"{self.model_name}-contact-0.9.0"
 
     def prepare(self, report: ProgressReporter | None = None) -> None:
         """Load persistent model state before accepting a worker lease."""
@@ -655,7 +655,7 @@ class AnalysisPipeline:
                         "taxonomy_id": "volleyball-inference-sdk.actions",
                         "taxonomy_version": "2.0",
                         "confidence": action.confidence,
-                        "attributes": {"source": "volleyball-multitask-v2"},
+                        "attributes": {"source": self.model_name},
                     }
             event_extensions: dict[str, Any] = (
                 {

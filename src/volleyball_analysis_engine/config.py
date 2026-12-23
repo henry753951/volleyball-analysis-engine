@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     device: str = "cuda:0"
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)
+    analysis_model: Literal["multitask", "unified"] = "multitask"
+    # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
+    unified_batch_size: int = Field(default=8, ge=1, le=64)
     multitask_sdk_root: Path = Path("src")
     multitask_checkpoint: Path = Path(".models/volleyball_multitask/best.pth")
     multitask_config: Path | None = None

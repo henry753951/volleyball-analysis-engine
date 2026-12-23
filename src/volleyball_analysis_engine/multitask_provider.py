@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import importlib
 import sys
-from collections.abc import Iterable, Sequence
-from dataclasses import replace
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any, cast
@@ -105,8 +105,23 @@ def _court_world_points() -> tuple[tuple[float, float], ...]:
 COURT60_WORLD_XY = _court_world_points()
 
 
+@dataclass(frozen=True, slots=True)
+class FrameEvidence:
+    """Model output of one source frame together with the pixels used for tracking crops."""
+
+    frame_index: int
+    frame: NDArray[np.uint8]
+    width: int
+    height: int
+    raw: dict[str, Any]
+
+
 class VolleyballMultitaskObservationProvider:
     """Use one temporal model pass for detection, action, court, pose and group state."""
+
+    source_name = "volleyball-multitask-v2"
+    preprocess_version = "sdk-centered-temporal-v2"
+    progress_stage = "volleyball_multitask_tracking"
 
     def __init__(
         self,
@@ -179,6 +194,9 @@ class VolleyballMultitaskObservationProvider:
             raise FileNotFoundError(f"missing volleyball multitask checkpoint: {self.checkpoint}")
         if self.config is not None and not self.config.is_file():
             raise FileNotFoundError(f"missing volleyball multitask config: {self.config}")
+        self._validate_tracker()
+
+    def _validate_tracker(self) -> None:
         if self.local_tracker == "deep_eiou":
             tracker_source = (
                 self.smp_root / "selective_mask_propagation" / "deep_eiou" / "tracker.py"
@@ -229,15 +247,6 @@ class VolleyballMultitaskObservationProvider:
         load_started = perf_counter()
         self.prepare(report)
         load_seconds = perf_counter() - load_started
-        predictor = self._predictor
-        video_module = importlib.import_module("volleyball_sdk.video")
-        packets = video_module.iter_video_clips(
-            clip_path,
-            frame_num=int(predictor.frame_num),
-            jump_frame=int(predictor.jump_frame),
-            sampling_mode=str(predictor.sampling_mode),
-            step=1,
-        )
         expected_frames = int(job.clip.video.total_frames)
         fps = float(job.clip.video.fps.num) / float(job.clip.video.fps.den)
         tracker: Any = None
@@ -248,55 +257,43 @@ class VolleyballMultitaskObservationProvider:
         actions: dict[tuple[int, int], ActionObservation] = {}
         poses: dict[int, tuple[PersonPoseObservation, ...]] = {}
         groups: dict[int, GroupActivityObservation] = {}
-        timing = {"model_seconds": 0.0, "tracking_seconds": 0.0, "frames": 0}
+        timing: dict[str, float] = {"model_seconds": 0.0, "tracking_seconds": 0.0, "frames": 0}
         width = 0
         height = 0
         inference_started = perf_counter()
-        for batch in self._batches(packets, self.batch_size):
-            clips = [packet[2] for packet in batch]
-            sizes = [packet[3] for packet in batch]
+        for evidence in self._evidence(clip_path, fps, timing):
+            frame_index, raw = evidence.frame_index, evidence.raw
+            width, height = evidence.width, evidence.height
+            if tracker is None:
+                tracker = self._build_tracker(fps=fps, width=width, height=height)
             started = perf_counter()
-            raw_results, model_timing = predictor.predict_batch_raw(clips, image_sizes=sizes)
-            timing["model_seconds"] += perf_counter() - started
-            for packet, raw in zip(batch, raw_results, strict=True):
-                frame_index, _timestamp, clip, (width, height) = packet
-                output_slot = (
-                    int(predictor.frame_num) // 2
-                    if str(predictor.sampling_mode) == "centered"
-                    else int(predictor.frame_num) - 1
+            frame_players, frame_poses, frame_actions = self._people(
+                raw,
+                frame=evidence.frame,
+                frame_index=frame_index,
+                width=width,
+                height=height,
+                tracker=tracker,
+            )
+            timing["tracking_seconds"] += perf_counter() - started
+            players[frame_index] = frame_players
+            poses[frame_index] = frame_poses
+            actions.update({(item.frame_index, item.track_id): item for item in frame_actions})
+            court = self._court(raw, frame_index)
+            if court is not None:
+                courts[frame_index] = court
+            ball = self._ball(raw, frame_index, width, height, ball_tracker)
+            if ball is not None:
+                balls[frame_index] = ball
+            group = self._group(raw, frame_index)
+            if group is not None:
+                groups[frame_index] = group
+            timing["frames"] += 1
+            if timing["frames"] % max(1, round(fps)) == 0:
+                report(
+                    0.08 + 0.62 * min(1.0, timing["frames"] / max(expected_frames, 1)),
+                    self.progress_stage,
                 )
-                frame = np.asarray(clip[output_slot], dtype=np.uint8)
-                if tracker is None:
-                    tracker = self._build_tracker(fps=fps, width=width, height=height)
-                started = perf_counter()
-                frame_players, frame_poses, frame_actions = self._people(
-                    raw,
-                    frame=frame,
-                    frame_index=frame_index,
-                    width=width,
-                    height=height,
-                    tracker=tracker,
-                )
-                timing["tracking_seconds"] += perf_counter() - started
-                players[frame_index] = frame_players
-                poses[frame_index] = frame_poses
-                actions.update({(item.frame_index, item.track_id): item for item in frame_actions})
-                court = self._court(raw, frame_index)
-                if court is not None:
-                    courts[frame_index] = court
-                ball = self._ball(raw, frame_index, width, height, ball_tracker)
-                if ball is not None:
-                    balls[frame_index] = ball
-                group = self._group(raw, frame_index)
-                if group is not None:
-                    groups[frame_index] = group
-                timing["frames"] += 1
-                if timing["frames"] % max(1, round(fps)) == 0:
-                    report(
-                        0.08 + 0.62 * min(1.0, timing["frames"] / max(expected_frames, 1)),
-                        "volleyball_multitask_tracking",
-                    )
-            del model_timing
         frame_count = int(timing["frames"])
         if frame_count != expected_frames:
             raise ValueError(
@@ -340,10 +337,10 @@ class VolleyballMultitaskObservationProvider:
             frame_height=height,
             fps=fps,
             metadata={
-                "detector": "volleyball-multitask-v2",
-                "court_detector": "volleyball-multitask-v2-court60",
-                "action_source": "volleyball-multitask-v2",
-                "group_activity_source": "volleyball-multitask-v2",
+                "detector": self.source_name,
+                "court_detector": f"{self.source_name}-court60",
+                "action_source": self.source_name,
+                "group_activity_source": self.source_name,
                 "tracker": (
                     "deep-eiou+OSNet-run-local"
                     if isinstance(tracker, DeepEiouTracker)
@@ -359,14 +356,12 @@ class VolleyballMultitaskObservationProvider:
                 "sdk_schema_version": self._sdk_version,
                 "checkpoint_sha256": _sha256(self.checkpoint),
                 "detector_stride": 1,
-                "temporal_frame_count": int(predictor.frame_num),
-                "temporal_jump_frame": int(predictor.jump_frame),
-                "temporal_sampling_mode": str(predictor.sampling_mode),
+                **self._temporal_metadata(fps),
                 "person_pose_recipe": {
-                    "namespace": f"volleyball-multitask-v2:{_sha256(self.checkpoint)}:coco17",
+                    "namespace": f"{self.source_name}:{_sha256(self.checkpoint)}:coco17",
                     "model_name": self.checkpoint.stem,
                     "checkpoint_sha256": _sha256(self.checkpoint),
-                    "preprocess_version": "sdk-centered-temporal-v2",
+                    "preprocess_version": self.preprocess_version,
                     "keypoint_layout": "COCO_17",
                     "coordinate_space": "NORMALIZED_VIDEO",
                 },
@@ -385,6 +380,43 @@ class VolleyballMultitaskObservationProvider:
                 },
             },
         )
+
+    def _temporal_metadata(self, fps: float) -> dict[str, object]:
+        """Describe how neighbouring frames reach the model."""
+        del fps
+        return {
+            "temporal_frame_count": int(self._predictor.frame_num),
+            "temporal_jump_frame": int(self._predictor.jump_frame),
+            "temporal_sampling_mode": str(self._predictor.sampling_mode),
+        }
+
+    def _evidence(
+        self, clip_path: Path, fps: float, timing: dict[str, float]
+    ) -> Iterator[FrameEvidence]:
+        """Yield model evidence once for every decoded source frame, in order."""
+        del fps
+        predictor = self._predictor
+        frame_num = int(predictor.frame_num)
+        centered = str(predictor.sampling_mode) == "centered"
+        output_slot = frame_num // 2 if centered else frame_num - 1
+        video_module = importlib.import_module("volleyball_sdk.video")
+        packets = video_module.iter_video_clips(
+            clip_path,
+            frame_num=frame_num,
+            jump_frame=int(predictor.jump_frame),
+            sampling_mode=str(predictor.sampling_mode),
+            step=1,
+        )
+        for batch in self._batches(packets, self.batch_size):
+            started = perf_counter()
+            raw_results, _model_timing = predictor.predict_batch_raw(
+                [packet[2] for packet in batch], image_sizes=[packet[3] for packet in batch]
+            )
+            timing["model_seconds"] += perf_counter() - started
+            for packet, raw in zip(batch, raw_results, strict=True):
+                frame_index, _timestamp, clip, (width, height) = packet
+                frame = np.asarray(clip[output_slot], dtype=np.uint8)
+                yield FrameEvidence(frame_index, frame, width, height, raw)
 
     @staticmethod
     def _batches(source: Iterable[Any], size: int) -> Iterable[list[Any]]:

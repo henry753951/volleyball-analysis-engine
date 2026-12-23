@@ -44,6 +44,8 @@ from .reid_feature_job import (
     SportsOsnetCropEncoder,
     build_reid_feature_artifacts,
 )
+from .unified_perception import UnifiedPerception
+from .unified_provider import UnifiedObservationProvider
 
 
 def match_bank_descriptor_artifacts(
@@ -559,6 +561,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
             settings.rally_scan_root,
             device=settings.device,
             batch_size=settings.rally_scan_batch_size,
+            perception=getattr(pipeline.provider, "perception", None),
         )
         if settings.rally_scan_enabled
         else None
@@ -631,6 +634,27 @@ async def run_worker(settings: Settings) -> None:
 
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
     """Build the single model pipeline shared by online and offline entrypoints."""
+    if settings.analysis_model == "unified":
+        unified = UnifiedObservationProvider(
+            UnifiedPerception(
+                settings.rally_scan_root,
+                device=settings.device,
+                batch_size=settings.unified_batch_size,
+            ),
+            smp_root=settings.smp_root,
+            osnet_checkpoint=settings.osnet_checkpoint,
+            device=settings.device,
+            detector_threshold=settings.detector_threshold,
+            warmup=settings.multitask_warmup,
+            local_tracker=settings.local_tracker,
+            local_sam3_enabled=settings.local_sam3_enabled,
+            local_sam3_python=settings.local_sam3_python,
+            local_sam3_bridge=settings.local_sam3_bridge,
+            local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
+            pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
+            pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
+        )
+        return AnalysisPipeline(unified, PipelineConfig())
     provider = VolleyballMultitaskObservationProvider(
         sdk_root=settings.multitask_sdk_root,
         checkpoint=settings.multitask_checkpoint,

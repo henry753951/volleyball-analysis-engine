@@ -35,9 +35,10 @@ PERSON, BALL = 0, 1
 MINIMUM_SCORE = 0.1
 DUPLICATE_OVERLAP = 0.75
 """Two person boxes overlapping more than this describe the same player."""
-SCORE_CALIBRATION = ((0.0, 0.10, 0.15, 0.30, 0.60, 1.0), (0.0, 0.15, 0.42, 0.72, 0.90, 1.0))
-"""The model is right about players at far lower scores than the tracker expects (it starts a
-track at 0.7). Measured on fixed-camera footage by counting players on the calibrated court."""
+SCORE_CALIBRATION = ((0.0, 0.10, 0.12, 0.60, 0.70, 1.0), (0.0, 0.12, 0.61, 0.71, 0.90, 1.0))
+"""The model is right about players at far lower scores than the tracker expects. Every usable
+detection may therefore continue a track (0.6), but only a confident one starts a track (0.7).
+Measured on fixed-camera footage by counting players on the calibrated court."""
 COURT_MIDPOINTS = {(0, 1): 10, (9, 0): 11, (8, 9): 12, (3, 4): 13, (4, 5): 14, (5, 6): 15}
 """Predicted midpoint of each court edge that has one."""
 

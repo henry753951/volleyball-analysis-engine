@@ -73,12 +73,13 @@ def test_repeated_boxes_of_one_player_are_reported_once() -> None:
     assert distinct_people(boxes, scores).tolist() == [1, 2]
 
 
-def test_calibrated_scores_reach_the_tracker_start_threshold() -> None:
+def test_weak_players_continue_tracks_but_do_not_start_them() -> None:
     known, calibrated = SCORE_CALIBRATION
 
     assert np.all(np.diff(calibrated) > 0)
-    assert np.interp(0.15, known, calibrated) >= Settings().detector_threshold
-    assert np.interp(0.30, known, calibrated) >= 0.7
+    assert np.interp(0.10, known, calibrated) < Settings().detector_threshold
+    assert 0.6 < np.interp(0.15, known, calibrated) < 0.7
+    assert np.interp(0.60, known, calibrated) >= 0.7
 
 
 def test_group_activity_is_mapped_by_name_not_by_previous_order() -> None:

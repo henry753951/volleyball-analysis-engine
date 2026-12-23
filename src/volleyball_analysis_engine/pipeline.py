@@ -26,6 +26,7 @@ from .association import associate_hit
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .geometry import estimate_homography, project_normalized_frame_point
+from .hit_type import measure_ball_motion, refine_hit_type
 from .inference import ObservationProvider
 from .records import (
     ActionObservation,
@@ -640,6 +641,7 @@ class AnalysisPipeline:
         # keep that exact sequence and do not silently add new AI contacts.
         specs = human_specs or validated_proposals
         specs.sort(key=lambda item: (item.anchor, item.anchor_origin != "human_anchor"))
+        served = False
         for index, spec in enumerate(specs):
             anchor = spec.anchor
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
@@ -676,15 +678,30 @@ class AnalysisPipeline:
                     radius=action_search_radius,
                 )
                 if action is not None:
-                    label = action.label
+                    motion = (
+                        None
+                        if association.ball is None
+                        else measure_ball_motion(
+                            balls,
+                            association.player,
+                            anchor_frame=anchor,
+                            contact_ball=association.ball,
+                            fps=fps,
+                            aspect_ratio=frame_width / frame_height,
+                        )
+                    )
+                    label = refine_hit_type(
+                        action.label, motion, receives_serve=index == 1 and served
+                    )
                     if index == 0 and job.boundaries and label in SERVICE_MOTIONS:
                         label = "serving"
+                        served = True
                     actor["action"] = {
                         "label": label,
                         "taxonomy_id": "volleyball-inference-sdk.actions",
                         "taxonomy_version": "2.0",
                         "confidence": action.confidence,
-                        "attributes": {"source": self.model_name},
+                        "attributes": {"source": self.model_name, "model_label": action.label},
                     }
             event_extensions: dict[str, Any] = (
                 {

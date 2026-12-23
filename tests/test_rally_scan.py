@@ -135,6 +135,7 @@ def test_result_reports_only_rallies_owned_by_the_core() -> None:
             RallyCandidate(130_000_000, 140_000_000, 0.9),
         ],
     )
+    assert isinstance(artifact.data, bytes)
     payload = json.loads(artifact.data)
     assert payload["proposals"] == [
         {
@@ -148,7 +149,7 @@ def test_result_reports_only_rallies_owned_by_the_core() -> None:
 @pytest.mark.parametrize("fps", [30, 60, 120])
 def test_sampling_keeps_five_triplets_per_second_across_files(tmp_path: Path, fps: int) -> None:
     """Triplets are 1/30 s apart whatever the source rate, and files join in capture time."""
-    paths = []
+    paths: list[Path] = []
     for part in range(2):
         path = tmp_path / f"{part}.mp4"
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), fps, (64, 36))

@@ -26,6 +26,7 @@ from .association import associate_hit
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .geometry import estimate_homography, project_normalized_frame_point
+from .ground_position import grounded_players, settle_court_positions
 from .hit_type import measure_ball_motion, refine_hit_type
 from .inference import ObservationProvider
 from .records import (
@@ -196,13 +197,21 @@ class AnalysisPipeline:
             raise ValueError(msg)
 
         reporter(0.72, "court_projection")
+        source_players, airborne = grounded_players(inferred.players, fps=inferred.fps)
         frames, homographies = self._project_frames(
-            inferred.players,
+            source_players,
             inferred.courts,
             source_last_frame=source_last_frame,
             destination_frames=destination_frames,
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
+        )
+        frames = settle_court_positions(
+            frames,
+            {
+                (self._map_frame(frame, source_last_frame, destination_frames), track_id)
+                for frame, track_id in airborne
+            },
         )
         balls = self._map_balls(inferred.balls, source_last_frame, destination_frames)
         actions = self._map_actions(inferred.actions, source_last_frame, destination_frames)

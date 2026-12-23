@@ -22,12 +22,15 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.0.0+multitask-v2"
+    provider_build_id: str = "volleyball-analysis-engine/2.1.0+unified-v1"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     device: str = "cuda:0"
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)
+    analysis_model: Literal["multitask", "unified"] = "multitask"
+    # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
+    unified_batch_size: int = Field(default=8, ge=1, le=64)
     multitask_sdk_root: Path = Path("src")
     multitask_checkpoint: Path = Path(".models/volleyball_multitask/best.pth")
     multitask_config: Path | None = None

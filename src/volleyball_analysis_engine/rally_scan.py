@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,10 +24,11 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest, RallyScanResult
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
 
+from .unified_perception import INPUT_HEIGHT, INPUT_WIDTH, UnifiedPerception
+
 RECIPE = "rally-scan/player-ball-temporal-v1"
 RATE_HZ = 5
 MOTION_STEP_SECONDS = 1 / 30
-INPUT_WIDTH, INPUT_HEIGHT = 1024, 576
 PERSON_THRESHOLD = 0.15
 CONTEXT_WINDOWS = ((-3, -1), (-1, 0), (0, 1), (1, 3), (3, 6), (-6, -3), (-2, 2))
 SWITCH_COST = 6.0
@@ -304,12 +304,19 @@ def sample_frames(segments: Iterable[SourceSegment]) -> Iterator[FrameTriplet]:
 class RallyScanner:
     """Own the perception model and run whole scan jobs."""
 
-    def __init__(self, root: Path, *, device: str, batch_size: int = 8) -> None:
-        """Keep paths only; weights are loaded by the first job."""
+    def __init__(
+        self,
+        root: Path,
+        *,
+        device: str,
+        batch_size: int = 8,
+        perception: UnifiedPerception | None = None,
+    ) -> None:
+        """Keep paths only; weights are loaded by the first job and may be shared."""
         self.root = root
         self.device = device
         self.batch_size = batch_size
-        self._model: Any = None
+        self.perception = perception or UnifiedPerception(root, device=device)
         self._classifier: RallyClassifier | None = None
 
     @property
@@ -320,24 +327,7 @@ class RallyScanner:
         return self._classifier
 
     def _load(self) -> Any:  # noqa: ANN401
-        if self._model is not None:
-            return self._model
-        import torch
-
-        source = str((self.root / "source").resolve())
-        if source not in sys.path:
-            sys.path.append(source)
-        importlib.import_module("causal_multitask.registry")
-        core: Any = importlib.import_module("engine.core")
-        config: Any = core.YAMLConfig(str(self.root / "config.yml"))
-        config.yaml_cfg["UnifiedModel"]["pretrained"] = None
-        model: Any = config.model
-        payload: Any = torch.load(
-            self.root / "perception.pth", map_location="cpu", weights_only=True
-        )
-        model.load_state_dict(payload["model"], strict=True)
-        self._model = model.to(self.device).deploy()
-        return self._model
+        return self.perception.load()
 
     def observe(self, frames: Sequence[FrameTriplet]) -> list[Observation]:
         """Run perception on independent frames; no temporal state crosses a batch."""

@@ -23,9 +23,10 @@ from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
 from .association import associate_hit
-from .contact_detection import detect_contact_proposals
+from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .geometry import estimate_homography, project_normalized_frame_point
+from .hit_type import measure_ball_motion, refine_hit_type
 from .inference import ObservationProvider
 from .records import (
     ActionObservation,
@@ -72,6 +73,19 @@ def resolve_track_court_sides(frames: list[FrameObservation]) -> dict[int, str]:
     return resolved
 
 
+BALL_ACTIONS = {
+    "setting": "setting",
+    "digging": "digging",
+    "spiking": "spiking",
+    "blocking": "blocking",
+    # A player who falls while touching the ball is digging it.
+    "falling": "digging",
+}
+"""Actions that can touch the ball, and the hit type each one stands for."""
+SERVICE_MOTIONS = frozenset({"setting", "spiking"})
+"""The model has no service class; a serve reads as one of these overhead motions."""
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     """Geometry and association thresholds independent of a specific model backend."""
@@ -110,8 +124,6 @@ class _AnalysisExecution:
 class AnalysisPipeline:
     """Produce one contract-valid AnalysisData artifact for an incoming job."""
 
-    analysis_version = "volleyball-multitask-v2-contact-0.9.0"
-
     def __init__(
         self,
         provider: ObservationProvider,
@@ -120,6 +132,8 @@ class AnalysisPipeline:
         """Configure one reusable model-backed analysis pipeline."""
         self.provider = provider
         self.config = config or PipelineConfig()
+        self.model_name = str(getattr(provider, "source_name", "volleyball-multitask-v2"))
+        self.analysis_version = f"{self.model_name}-contact-0.9.0"
 
     def prepare(self, report: ProgressReporter | None = None) -> None:
         """Load persistent model state before accepting a worker lease."""
@@ -519,12 +533,12 @@ class AnalysisPipeline:
         proposals = (
             []
             if human_specs
-            else detect_contact_proposals(
+            else detect_flight_contacts(
                 balls,
                 start_frame=first_anchor,
                 end_frame=last_anchor,
                 fps=fps,
-                protected_frames=set(),
+                aspect_ratio=frame_width / frame_height,
             )
         )
         proposal_specs = [
@@ -543,7 +557,7 @@ class AnalysisPipeline:
                 detection_confidence=proposal.confidence,
                 point=None,
                 detection={
-                    "method": "piecewise_ball_flight_v2",
+                    "method": "piecewise_ball_flight_v3",
                     "direction_change": proposal.direction_change,
                     "acceleration": proposal.acceleration,
                     "speed_ratio": proposal.speed_ratio,
@@ -583,7 +597,20 @@ class AnalysisPipeline:
                 association.observation_frame,
                 association.confidence,
             )
-            validated = actor is not None
+            action = (
+                None
+                if association.player is None
+                else self.contact_action(
+                    actions,
+                    frame_index=association.observation_frame,
+                    track_id=association.player.source_track_id,
+                    radius=action_search_radius,
+                )
+            )
+            # The ball also turns when it hits the floor, the net or a bystander. Somebody next to
+            # it only counts as the hitter when the model saw them play the ball.
+            plays_ball = action is not None and action.label in BALL_ACTIONS
+            validated = actor is not None and (plays_ball or not actions)
             if validated:
                 validated_proposal_ids.add(spec.key_point_id)
             contact_suggestions.append(
@@ -614,6 +641,7 @@ class AnalysisPipeline:
         # keep that exact sequence and do not silently add new AI contacts.
         specs = human_specs or validated_proposals
         specs.sort(key=lambda item: (item.anchor, item.anchor_origin != "human_anchor"))
+        served = False
         for index, spec in enumerate(specs):
             anchor = spec.anchor
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
@@ -643,19 +671,37 @@ class AnalysisPipeline:
                 frame_height=frame_height,
             )
             if actor is not None and association.player is not None:
-                action = self._nearest_action(
+                action = self.contact_action(
                     actions,
                     frame_index=association.observation_frame,
                     track_id=association.player.source_track_id,
                     radius=action_search_radius,
                 )
                 if action is not None:
+                    motion = (
+                        None
+                        if association.ball is None
+                        else measure_ball_motion(
+                            balls,
+                            association.player,
+                            anchor_frame=anchor,
+                            contact_ball=association.ball,
+                            fps=fps,
+                            aspect_ratio=frame_width / frame_height,
+                        )
+                    )
+                    label = refine_hit_type(
+                        action.label, motion, receives_serve=index == 1 and served
+                    )
+                    if index == 0 and job.boundaries and label in SERVICE_MOTIONS:
+                        label = "serving"
+                        served = True
                     actor["action"] = {
-                        "label": action.label,
+                        "label": label,
                         "taxonomy_id": "volleyball-inference-sdk.actions",
                         "taxonomy_version": "2.0",
                         "confidence": action.confidence,
-                        "attributes": {"source": "volleyball-multitask-v2"},
+                        "attributes": {"source": self.model_name, "model_label": action.label},
                     }
             event_extensions: dict[str, Any] = (
                 {
@@ -715,22 +761,36 @@ class AnalysisPipeline:
         return events, contact_suggestions
 
     @staticmethod
-    def _nearest_action(
+    def contact_action(
         actions: dict[tuple[int, int], ActionObservation],
         *,
         frame_index: int | None,
         track_id: int,
         radius: int = 3,
     ) -> ActionObservation | None:
+        """Return the hit type of one player around a contact, or their nearest action."""
         if frame_index is None:
             return None
         candidates = [
             action
-            for (candidate_frame, candidate_track), action in actions.items()
-            if candidate_track == track_id and abs(candidate_frame - frame_index) <= radius
+            for frame in range(frame_index - radius, frame_index + radius + 1)
+            if (action := actions.get((frame, track_id))) is not None
         ]
         if not candidates:
             return None
+        # One frame is noisy, and the hitter often reads as moving or standing at the exact
+        # contact. Let every frame around it vote among the actions that can touch the ball.
+        votes: dict[str, float] = defaultdict(float)
+        for action in candidates:
+            if action.label in BALL_ACTIONS:
+                votes[BALL_ACTIONS[action.label]] += action.confidence or 0.0
+        if votes:
+            label = max(votes, key=votes.__getitem__)
+            candidates = [
+                replace(action, label=label)
+                for action in candidates
+                if BALL_ACTIONS.get(action.label) == label
+            ]
         return min(candidates, key=lambda action: abs(action.frame_index - frame_index))
 
     @staticmethod

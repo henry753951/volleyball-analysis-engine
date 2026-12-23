@@ -299,7 +299,7 @@ def test_pipeline_preserves_authoritative_keypoint_frames_and_builds_analysis_da
     assert "fixed_roster_reid" not in bundle.domain.extensions
     action = bundle.domain.contact_events[0].actors[0].action
     assert action is not None
-    assert action.label == "setting"
+    assert action.label == "serving"
     validate_analysis_data_bytes(bundle.analysis_data_bytes)
 
 
@@ -377,7 +377,7 @@ def test_pipeline_does_not_generate_contact_proposals_over_manual_markers(
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"unit-test")
 
-    with patch("volleyball_analysis_engine.pipeline.detect_contact_proposals") as detect_proposals:
+    with patch("volleyball_analysis_engine.pipeline.detect_flight_contacts") as detect_proposals:
         bundle = AnalysisPipeline(FakeProvider()).analyze(job(), clip)
 
     detect_proposals.assert_not_called()
@@ -477,3 +477,41 @@ def test_track_side_abstains_for_midline_jitter_and_short_evidence() -> None:
     ]
 
     assert resolve_track_court_sides(frames) == {1: "unknown"}
+
+
+def _action(frame: int, label: str, confidence: float) -> tuple[tuple[int, int], ActionObservation]:
+    return (frame, 7), ActionObservation(frame, 7, label, confidence)
+
+
+def test_hit_type_is_the_ball_action_seen_most_around_the_contact() -> None:
+    actions = dict(
+        [
+            _action(8, "spiking", 0.4),
+            _action(9, "spiking", 0.4),
+            _action(10, "standing", 0.9),
+            _action(11, "setting", 0.6),
+        ]
+    )
+
+    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=3)
+
+    assert found is not None
+    assert (found.label, found.frame_index) == ("spiking", 9)
+
+
+def test_a_falling_player_who_touches_the_ball_is_digging() -> None:
+    actions = dict([_action(9, "falling", 0.8), _action(10, "moving", 0.9)])
+
+    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=3)
+
+    assert found is not None
+    assert found.label == "digging"
+
+
+def test_without_a_ball_action_the_nearest_frame_is_reported() -> None:
+    actions = dict([_action(5, "moving", 0.9), _action(10, "standing", 0.5)])
+
+    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=6)
+
+    assert found is not None
+    assert found.label == "standing"

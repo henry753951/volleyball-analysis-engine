@@ -5,13 +5,13 @@ Docker-first worker for running the external AI side of
 
 ```text
 canonical clip
-→ Volleyball inference SDK v2 temporal multitask inference on every target frame
+→ multitask or unified model inference on every target frame
   (person/ball/action + Court60 + COCO-17 pose + group activity in one pass)
 → OSNet appearance embeddings
 → upstream DeepEIOU run-local tracking
 → selective SAM3 correction only for low-margin/gap ambiguity windows
 → versioned ReID evidence jobs with co-visibility cannot-links (separate from Local IDs)
-→ ball-trajectory contact proposal detection between explicit segment START/END boundaries
+→ ball-flight contact proposal detection between explicit segment START/END boundaries
 → contact-to-player association
 → AnalysisResult 1.1 JSON + VOV1 overlay + developer artifacts
 ```
@@ -30,6 +30,22 @@ the best-quality observation from each of four temporal bins is averaged into th
 prototype. Per-frame embeddings remain transient and are never written to the result. The bank
 also exports simultaneous-track cannot-links so a downstream match/roster identity service can
 consolidate clips without rewriting clip-local track IDs.
+
+## Analysis models
+
+`VOLLYAI_ANALYSIS_MODEL` selects the model that supplies people, poses, actions, ball, court and
+group activity. Tracking, contacts, association and the wire format are shared.
+
+| Value | Model | Assets |
+|---|---|---|
+| `multitask` (default) | Volleyball inference SDK v2, five centered frames | `VOLLYAI_MULTITASK_CHECKPOINT` |
+| `unified` | One frame plus two earlier motion frames | `VOLLYAI_RALLY_SCAN_ROOT`, shared with the rally scan |
+
+The unified model is supplied by the host and must not be redistributed. Its people are correct at
+lower scores than the tracker expects, so the provider calibrates them before tracking.
+
+Contacts come from splitting the whole ball track into free flights. The split bridges the short
+moment in which the hands hide the ball, and a stray detection does not create a contact.
 
 ## Rally scan
 

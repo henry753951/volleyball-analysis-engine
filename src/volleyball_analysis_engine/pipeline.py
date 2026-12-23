@@ -72,7 +72,17 @@ def resolve_track_court_sides(frames: list[FrameObservation]) -> dict[int, str]:
     return resolved
 
 
-BALL_ACTIONS = frozenset({"setting", "digging", "spiking", "blocking"})
+BALL_ACTIONS = {
+    "setting": "setting",
+    "digging": "digging",
+    "spiking": "spiking",
+    "blocking": "blocking",
+    # A player who falls while touching the ball is digging it.
+    "falling": "digging",
+}
+"""Actions that can touch the ball, and the hit type each one stands for."""
+SERVICE_MOTIONS = frozenset({"setting", "spiking"})
+"""The model has no service class; a serve reads as one of these overhead motions."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,7 +596,20 @@ class AnalysisPipeline:
                 association.observation_frame,
                 association.confidence,
             )
-            validated = actor is not None
+            action = (
+                None
+                if association.player is None
+                else self.contact_action(
+                    actions,
+                    frame_index=association.observation_frame,
+                    track_id=association.player.source_track_id,
+                    radius=action_search_radius,
+                )
+            )
+            # The ball also turns when it hits the floor, the net or a bystander. Somebody next to
+            # it only counts as the hitter when the model saw them play the ball.
+            plays_ball = action is not None and action.label in BALL_ACTIONS
+            validated = actor is not None and (plays_ball or not actions)
             if validated:
                 validated_proposal_ids.add(spec.key_point_id)
             contact_suggestions.append(
@@ -646,15 +669,18 @@ class AnalysisPipeline:
                 frame_height=frame_height,
             )
             if actor is not None and association.player is not None:
-                action = self._nearest_action(
+                action = self.contact_action(
                     actions,
                     frame_index=association.observation_frame,
                     track_id=association.player.source_track_id,
                     radius=action_search_radius,
                 )
                 if action is not None:
+                    label = action.label
+                    if index == 0 and job.boundaries and label in SERVICE_MOTIONS:
+                        label = "serving"
                     actor["action"] = {
-                        "label": action.label,
+                        "label": label,
                         "taxonomy_id": "volleyball-inference-sdk.actions",
                         "taxonomy_version": "2.0",
                         "confidence": action.confidence,
@@ -718,13 +744,14 @@ class AnalysisPipeline:
         return events, contact_suggestions
 
     @staticmethod
-    def _nearest_action(
+    def contact_action(
         actions: dict[tuple[int, int], ActionObservation],
         *,
         frame_index: int | None,
         track_id: int,
         radius: int = 3,
     ) -> ActionObservation | None:
+        """Return the hit type of one player around a contact, or their nearest action."""
         if frame_index is None:
             return None
         candidates = [
@@ -739,10 +766,14 @@ class AnalysisPipeline:
         votes: dict[str, float] = defaultdict(float)
         for action in candidates:
             if action.label in BALL_ACTIONS:
-                votes[action.label] += action.confidence or 0.0
+                votes[BALL_ACTIONS[action.label]] += action.confidence or 0.0
         if votes:
             label = max(votes, key=votes.__getitem__)
-            candidates = [action for action in candidates if action.label == label]
+            candidates = [
+                replace(action, label=label)
+                for action in candidates
+                if BALL_ACTIONS.get(action.label) == label
+            ]
         return min(candidates, key=lambda action: abs(action.frame_index - frame_index))
 
     @staticmethod

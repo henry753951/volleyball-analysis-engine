@@ -377,7 +377,7 @@ def test_pipeline_does_not_generate_contact_proposals_over_manual_markers(
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"unit-test")
 
-    with patch("volleyball_analysis_engine.pipeline.detect_contact_proposals") as detect_proposals:
+    with patch("volleyball_analysis_engine.pipeline.detect_flight_contacts") as detect_proposals:
         bundle = AnalysisPipeline(FakeProvider()).analyze(job(), clip)
 
     detect_proposals.assert_not_called()

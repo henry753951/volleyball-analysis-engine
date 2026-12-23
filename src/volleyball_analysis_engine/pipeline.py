@@ -23,7 +23,7 @@ from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
 from .association import associate_hit
-from .contact_detection import detect_contact_proposals
+from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .geometry import estimate_homography, project_normalized_frame_point
 from .inference import ObservationProvider
@@ -519,12 +519,12 @@ class AnalysisPipeline:
         proposals = (
             []
             if human_specs
-            else detect_contact_proposals(
+            else detect_flight_contacts(
                 balls,
                 start_frame=first_anchor,
                 end_frame=last_anchor,
                 fps=fps,
-                protected_frames=set(),
+                aspect_ratio=frame_width / frame_height,
             )
         )
         proposal_specs = [
@@ -543,7 +543,7 @@ class AnalysisPipeline:
                 detection_confidence=proposal.confidence,
                 point=None,
                 detection={
-                    "method": "piecewise_ball_flight_v2",
+                    "method": "piecewise_ball_flight_v3",
                     "direction_change": proposal.direction_change,
                     "acceleration": proposal.acceleration,
                     "speed_ratio": proposal.speed_ratio,

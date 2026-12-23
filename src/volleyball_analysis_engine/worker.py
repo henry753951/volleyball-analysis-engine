@@ -25,6 +25,7 @@ from volleyball_monitoring_ai.provider_work import ProviderWorkKind
 from .config import Settings
 from .fixed_court import FixedCourtLibrary
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
+from .mono_ball import MonoBall
 from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
 from .pipeline import AnalysisPipeline, PipelineConfig
@@ -657,7 +658,12 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
             pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
             court_library=court_library,
         )
-        return AnalysisPipeline(unified, PipelineConfig())
+        mono = (
+            MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
+        )
+        if mono is not None:
+            mono.validate_assets()
+        return AnalysisPipeline(unified, PipelineConfig(), mono)
     provider = VolleyballMultitaskObservationProvider(
         sdk_root=settings.multitask_sdk_root,
         checkpoint=settings.multitask_checkpoint,
@@ -670,7 +676,9 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
         reid_every=settings.reid_every,
         fp16=settings.multitask_fp16,
         warmup=settings.multitask_warmup,
-        local_tracker=settings.local_tracker,
+        local_tracker=(
+            "deep_eiou" if settings.local_tracker == "model" else settings.local_tracker
+        ),
         local_sam3_enabled=settings.local_sam3_enabled,
         local_sam3_python=settings.local_sam3_python,
         local_sam3_bridge=settings.local_sam3_bridge,

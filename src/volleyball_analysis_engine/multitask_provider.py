@@ -24,6 +24,7 @@ from .inference import (
     normalize_frame_bbox,
 )
 from .local_tracking import DeepEiouTracker, SelectiveSam3Augmenter, SelectiveSam3Result
+from .model_tracking import ModelTracker, PeopleEvidence, finish_tracks
 from .records import (
     ActionObservation,
     BallObservation,
@@ -105,6 +106,13 @@ def _court_world_points() -> tuple[tuple[float, float], ...]:
 
 
 COURT60_WORLD_XY = _court_world_points()
+TRACKER_NAMES = {
+    "deep_eiou": "deep-eiou+OSNet-run-local",
+    "harmonic": "harmonic-mean-eiou+OSNet-run-local",
+    "model": "perception-model-identity-run-local",
+}
+MINIMUM_COURT_SHARE = 0.5
+"""Share of frames in which the model must find the court before it is trusted for a clip."""
 
 
 def fixed_court_frame(
@@ -181,7 +189,7 @@ class VolleyballMultitaskObservationProvider:
         self.reid_every = max(1, reid_every)
         self.fp16 = fp16
         self.warmup = warmup
-        if local_tracker not in {"deep_eiou", "harmonic"}:
+        if local_tracker not in TRACKER_NAMES:
             raise ValueError(f"unsupported local tracker: {local_tracker}")
         self.local_tracker = local_tracker
         self.smp_root = smp_root
@@ -305,11 +313,7 @@ class VolleyballMultitaskObservationProvider:
             players[frame_index] = frame_players
             poses[frame_index] = frame_poses
             actions.update({(item.frame_index, item.track_id): item for item in frame_actions})
-            court = (
-                self._court(raw, frame_index)
-                if fixed_court is None
-                else fixed_court_frame(fixed_court, frame_index, width=width, height=height)
-            )
+            court = self._court(raw, frame_index)
             if court is not None:
                 courts[frame_index] = court
             ball = self._ball(raw, frame_index, width, height, ball_tracker)
@@ -329,6 +333,15 @@ class VolleyballMultitaskObservationProvider:
             raise ValueError(
                 f"decoded frame count mismatch: job={expected_frames}, decoded={frame_count}"
             )
+        players, poses, actions = self._finish_people(tracker, players, poses, actions, fps)
+        if fixed_court is not None and len(courts) < MINIMUM_COURT_SHARE * frame_count:
+            # The model cannot read this view, but the camera is known and has not moved.
+            courts = {
+                index: fixed_court_frame(fixed_court, index, width=width, height=height)
+                for index in range(frame_count)
+            }
+        else:
+            fixed_court = None
         sam3_started = perf_counter()
         sam3_result = SelectiveSam3Result("not_applicable", (), 0, 0)
         if isinstance(tracker, DeepEiouTracker):
@@ -375,11 +388,7 @@ class VolleyballMultitaskObservationProvider:
                 ),
                 "action_source": self.source_name,
                 "group_activity_source": self.source_name,
-                "tracker": (
-                    "deep-eiou+OSNet-run-local"
-                    if isinstance(tracker, DeepEiouTracker)
-                    else "harmonic-mean-eiou+OSNet-run-local"
-                ),
+                "tracker": TRACKER_NAMES[self.local_tracker],
                 "selective_sam3": {
                     "status": sam3_result.status,
                     "window_count": sam3_result.window_count,
@@ -540,7 +549,11 @@ class VolleyballMultitaskObservationProvider:
         )
         person_boxes = boxes[person_indices].astype(np.float32, copy=False)
         person_scores = scores[person_indices].astype(np.float32, copy=False)
-        embeddings = self._person_embeddings(frame, person_boxes, frame_index)
+        embeddings = (
+            self._identities(raw, person_indices)
+            if self.local_tracker == "model"
+            else self._person_embeddings(frame, person_boxes, frame_index)
+        )
         tracked = tracker.update(frame_index, person_boxes, person_scores, embeddings)
         human_points = _numpy(raw.get("human_keypoints"), np.float32)
         human_visibility = _numpy(raw.get("human_visibility"), np.float32)
@@ -626,6 +639,31 @@ class VolleyballMultitaskObservationProvider:
                 )
             )
         return tuple(result_players), tuple(result_poses), tuple(result_actions)
+
+    def _finish_people(
+        self,
+        tracker: Any,
+        players: dict[int, tuple[PlayerObservation, ...]],
+        poses: dict[int, tuple[PersonPoseObservation, ...]],
+        actions: dict[tuple[int, int], ActionObservation],
+        fps: float,
+    ) -> tuple[
+        dict[int, tuple[PlayerObservation, ...]],
+        dict[int, tuple[PersonPoseObservation, ...]],
+        dict[tuple[int, int], ActionObservation],
+    ]:
+        """Improve the tracks with what is only known at the end of the clip."""
+        if not isinstance(tracker, ModelTracker):
+            return players, poses, actions
+        done = finish_tracks(PeopleEvidence(players, poses, actions), tracker.links(), fps=fps)
+        return done.players, done.poses, done.actions
+
+    def _identities(
+        self, raw: dict[str, Any], people: NDArray[np.int64]
+    ) -> NDArray[np.float32] | None:
+        """Return the model's own identity vectors, when it has any."""
+        del raw, people
+        return None
 
     def _person_embeddings(
         self,

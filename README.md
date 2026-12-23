@@ -47,6 +47,21 @@ lower scores than the tracker expects, so the provider calibrates them before tr
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
 moment in which the hands hide the ball, and a stray detection does not create a contact.
 
+## One model for people, court and ball, then the third dimension
+
+The host-provided perception model supplies players, poses, actions, the court and the 2D ball.
+Players are followed with its own identity vectors (`VOLLYAI_LOCAL_TRACKER=model`). They describe
+the moment, so they decide between neighbouring frames and short breaks, and broken tracks are
+joined after the clip. The court comes from the model as well; a measured court is only used when
+the model finds none in most frames of a known fixed camera.
+
+`VOLLYAI_MONO_ENABLED=true` lifts the 2D ball to 3D with the host-provided Mono model. The court of
+every frame gives the position, turn and zoom of the camera, also while it moves. Contacts then
+carry `detection.ball_3d` (place, height, speed) and the result carries `ball_trajectory_3d`.
+Mono sees the ball of a new camera too far away by a constant factor, which gravity and the places
+of the hitters correct: per rally, or better once per match in `cameras/*.json`. Footage must run
+at 30 or 60 fps.
+
 ## Who hit the ball, and how
 
 The hitter is the player whose hand is at the ball, compared within the same frames. When several

@@ -14,6 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .inference import ProgressReporter
+from .model_tracking import ModelTracker
 from .multitask_provider import (
     COURT60_KEYPOINT_COUNT,
     COURT_DENSE_EDGE_BASE_PAIRS,
@@ -102,6 +103,7 @@ def to_raw_evidence(item: FramePerception, *, width: int, height: int) -> dict[s
         "human_visibility": item.keypoint_scores[keep],
         "action_labels": item.actions[keep].argmax(1),
         "action_scores": item.actions[keep].max(1),
+        "person_identities": item.identities[keep],
         "court_valid": item.court_valid,
         "court_keypoints_raw": COURT60_FROM_17 @ item.court_points * scale,
         "court_visibility": np.full(COURT60_KEYPOINT_COUNT, item.court_score),
@@ -159,12 +161,24 @@ class UnifiedObservationProvider(VolleyballMultitaskObservationProvider):
         if self.warmup:
             blank = np.zeros((INPUT_HEIGHT, INPUT_WIDTH, 3), np.uint8)
             self.perception.infer([(blank, blank, blank)], [0.0], [0], ClipState())
-        if report is not None:
-            report(0.055, "loading_tracking_osnet")
-        self._osnet.prepare()
+        if self.local_tracker != "model":
+            if report is not None:
+                report(0.055, "loading_tracking_osnet")
+            self._osnet.prepare()
         self._predictor = model
         if report is not None:
             report(0.07, "volleyball_unified_ready")
+
+    def _build_tracker(self, *, fps: float, width: int, height: int) -> Any:  # noqa: ANN401
+        """Follow players with what the model itself remembers them by."""
+        if self.local_tracker == "model":
+            return ModelTracker(fps=fps)
+        return super()._build_tracker(fps=fps, width=width, height=height)
+
+    def _identities(
+        self, raw: dict[str, Any], people: NDArray[np.int64]
+    ) -> NDArray[np.float32] | None:
+        return np.asarray(raw["person_identities"], np.float32)[people]
 
     def _temporal_metadata(self, fps: float) -> dict[str, object]:
         return {

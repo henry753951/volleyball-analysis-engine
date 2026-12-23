@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -38,7 +39,8 @@ from .hit_type import (
     next_side,
     refine_hit_type,
 )
-from .inference import ObservationProvider
+from .inference import InferenceResult, ObservationProvider
+from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
 from .records import (
     ActionObservation,
     BallObservation,
@@ -53,6 +55,9 @@ ProgressReporter = Callable[[float, str], None]
 COURT_SIDE_DEADBAND = 0.04
 MIN_COURT_SIDE_OBSERVATIONS = 5
 MIN_COURT_SIDE_SHARE = 0.65
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _noop_progress(_progress: float, _stage: str) -> None:
@@ -140,9 +145,11 @@ class AnalysisPipeline:
         self,
         provider: ObservationProvider,
         config: PipelineConfig | None = None,
+        mono: MonoBall | None = None,
     ) -> None:
         """Configure one reusable model-backed analysis pipeline."""
         self.provider = provider
+        self.mono = mono
         self.config = config or PipelineConfig()
         self.model_name = str(getattr(provider, "source_name", "volleyball-multitask-v2"))
         self.analysis_version = f"{self.model_name}-contact-0.9.0"
@@ -152,6 +159,8 @@ class AnalysisPipeline:
         prepare = getattr(self.provider, "prepare", None)
         if callable(prepare):
             prepare(report or _noop_progress)
+        if self.mono is not None:
+            self.mono.prepare()
 
     def analyze(
         self,
@@ -241,6 +250,14 @@ class AnalysisPipeline:
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
+        reporter(0.85, "ball_3d")
+        flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
+        if flight is not None:
+            self._add_flight(
+                events,
+                flight,
+                lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
+            )
         tracks = self._build_tracks(frames)
         paths = self._build_paths(events)
 
@@ -275,6 +292,18 @@ class AnalysisPipeline:
             "canonical_frame_count": destination_frames,
             "provider_work_boundary": "base-analysis-without-identity",
         }
+        if flight is not None:
+            extensions["ball_trajectory_3d"] = {
+                **flight.metadata,
+                "axes": ["frame_index", "along_court_m", "across_court_m", "height_m"],
+                "frames": [
+                    [
+                        self._map_frame(frame, source_last_frame, destination_frames),
+                        *(round(value, 2) for value in position),
+                    ]
+                    for frame, position in sorted(flight.positions.items())
+                ],
+            }
         domain = AnalysisDomainData.model_validate(
             {
                 "schema_version": "1.0.0",
@@ -963,6 +992,52 @@ class AnalysisPipeline:
             "court_pos": {"x": court_pos[0], "y": court_pos[1]},
             "confidence": 0.65,
         }
+
+    def _lift_ball(
+        self, clip_path: Path, inferred: InferenceResult, hits: list[Hit]
+    ) -> BallFlight | None:
+        """Add the third dimension; a clip without it is still a complete analysis."""
+        if self.mono is None:
+            return None
+        try:
+            return self.mono.lift(clip_path, inferred, hits)
+        except Exception:
+            LOGGER.exception("ball lifting failed; the analysis continues with the 2D ball")
+            return None
+
+    @staticmethod
+    def _add_flight(
+        events: list[dict[str, Any]], flight: BallFlight, source_frame: Callable[[int], int]
+    ) -> None:
+        """Describe every contact by the 3D ball: place, height and the speed it leaves with."""
+        for event in events:
+            anchor = source_frame(int(event["anchor_frame_index"]))
+            position = flight.near(anchor)
+            if position is None:
+                continue
+            along, across, height = position
+            speed = flight.speed_after(anchor)
+            extensions = cast("dict[str, Any]", event["extensions"])
+            extensions["detection"] = {
+                **(extensions.get("detection") or {}),
+                "ball_3d": {
+                    "court_pos": {"x": round(along / 18, 4), "y": round(across / 9, 4)},
+                    "height_m": round(max(height, 0.0), 2),
+                    "speed_after_mps": None if speed is None else round(speed, 1),
+                    "model": flight.metadata.get("model"),
+                },
+            }
+            places = cast("list[dict[str, Any]]", event["representative_court_positions"])
+            if not places or places[0]["basis"] == "terminal_projection":
+                # Projecting a flying ball onto the floor puts it far behind its real place.
+                event["representative_court_positions"] = [
+                    {
+                        "track_id": None,
+                        "basis": "provider_defined",
+                        "court_pos": {"x": along / 18, "y": across / 9},
+                        "confidence": 0.8,
+                    }
+                ]
 
     @staticmethod
     def _build_tracks(frames: list[FrameObservation]) -> list[dict[str, Any]]:

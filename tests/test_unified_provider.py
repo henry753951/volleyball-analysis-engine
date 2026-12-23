@@ -33,6 +33,7 @@ def frame(group: NDArray[np.float32] | None = None) -> FramePerception:
         keypoints=np.full((2, 17, 2), 0.5, np.float32),
         keypoint_scores=np.ones((2, 17), np.float32),
         actions=np.eye(9, dtype=np.float32)[[4, 0]] * np.float32(0.7),
+        identities=np.eye(128, dtype=np.float32)[:2],
         ball_candidates=np.asarray([[0.5, 0.25], [0.9, 0.9]], np.float32),
         ball_scores=np.asarray([0.8, 0.2], np.float32),
         ball_plain_scores=np.asarray([0.8, 0.2], np.float32),
@@ -123,11 +124,19 @@ def test_unreadable_clip_fails_instead_of_returning_no_frames(tmp_path: Path) ->
 
 
 def test_unified_model_is_selected_by_configuration() -> None:
-    pipeline = build_pipeline(Settings(analysis_model="unified"))
+    pipeline = build_pipeline(Settings())
 
     assert isinstance(pipeline.provider, UnifiedObservationProvider)
+    assert pipeline.provider.local_tracker == "model"
+    assert pipeline.mono is None
     assert pipeline.analysis_version.startswith("volleyball-unified-v1")
-    assert build_pipeline(Settings()).analysis_version.startswith("volleyball-multitask-v2")
+    previous = build_pipeline(Settings(analysis_model="multitask"))
+    assert previous.analysis_version.startswith("volleyball-multitask-v2")
+
+
+def test_missing_ball_model_stops_the_worker_before_it_registers(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="missing Mono asset"):
+        build_pipeline(Settings(mono_enabled=True, mono_root=tmp_path))
 
 
 def test_clip_state_is_not_shared_between_clips() -> None:

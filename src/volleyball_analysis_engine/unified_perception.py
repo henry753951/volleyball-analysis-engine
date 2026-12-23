@@ -45,6 +45,8 @@ class FramePerception:
     keypoints: NDArray[np.float32]
     keypoint_scores: NDArray[np.float32]
     actions: NDArray[np.float32]
+    identities: NDArray[np.float32]
+    """What the model remembers a person by, one unit vector each."""
     ball_candidates: NDArray[np.float32]
     ball_scores: NDArray[np.float32]
     ball_plain_scores: NDArray[np.float32]
@@ -163,6 +165,7 @@ class UnifiedPerception:
             actions = (out["pred_actions"].float()[rows, query] + prior).softmax(-1)
             actionness = out["pred_actionness"].float()[rows, query].sigmoid()
             actions = actions * actionness.reshape(size, -1, 1)
+            identities = out["pred_track_embed"].float()[rows, query]
             slots = out["ball_slot_logit"].float().sigmoid()
             slots = slots * out["ball_slot_quality"].float().sigmoid()
             inside = out["pred_court_visibility"].float()
@@ -175,6 +178,7 @@ class UnifiedPerception:
         points = cpu(result["human_keypoints"])[:, :MAX_PEOPLE]
         visible = cpu(result["human_confidence"])[:, :MAX_PEOPLE]
         labels = cpu(actions)[:, :MAX_PEOPLE]
+        known = cpu(identities)[:, :MAX_PEOPLE]
         candidates = cpu(out["pred_ball_candidates"])
         ranked = cpu(out["pred_ball_candidate_scores"])
         plain = cpu(slots)
@@ -189,6 +193,7 @@ class UnifiedPerception:
                 keypoints=points[row],
                 keypoint_scores=visible[row],
                 actions=labels[row],
+                identities=known[row],
                 ball_candidates=candidates[row],
                 ball_scores=ranked[row],
                 ball_plain_scores=plain[row],

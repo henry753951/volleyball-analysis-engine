@@ -22,13 +22,14 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.4.0+unified-v1"
+    provider_build_id: str = "volleyball-analysis-engine/2.5.0+unified-mono-v12"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     device: str = "cuda:0"
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)
-    analysis_model: Literal["multitask", "unified"] = "multitask"
+    # "multitask" is the previous model; nothing uses it unless it is asked for.
+    analysis_model: Literal["multitask", "unified"] = "unified"
     # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
     unified_batch_size: int = Field(default=8, ge=1, le=64)
     multitask_sdk_root: Path = Path("src")
@@ -37,7 +38,7 @@ class Settings(BaseSettings):
     multitask_batch_size: int = Field(default=4, ge=1, le=64)
     multitask_fp16: bool = True
     multitask_warmup: bool = True
-    local_tracker: Literal["deep_eiou", "harmonic"] = "deep_eiou"
+    local_tracker: Literal["model", "deep_eiou", "harmonic"] = "model"
     local_sam3_enabled: bool = True
     local_sam3_python: Path = Path(
         "../volley-ai/upstream/selective-mask-propagation/.venv/Scripts/python.exe"
@@ -51,6 +52,9 @@ class Settings(BaseSettings):
     rally_scan_enabled: bool = False
     # Host-provided perception code and weights; never packaged with this repository.
     rally_scan_root: Path = Path(".models/rally_scan")
+    # Host-provided 3D ball model; never packaged with this repository.
+    mono_enabled: bool = False
+    mono_root: Path = Path(".models/mono")
     # Measured courts of known fixed cameras, one .npz per camera. Missing directory: feature off.
     fixed_court_root: Path = Path(".models/rally_scan/courts")
     rally_scan_batch_size: int = Field(default=8, ge=1, le=64)

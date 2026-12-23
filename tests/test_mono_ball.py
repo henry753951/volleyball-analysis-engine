@@ -1,0 +1,93 @@
+"""Geometry around the host-provided 3D ball model."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from volleyball_analysis_engine.mono_ball import (
+    EMBEDDING,
+    BallFlight,
+    Hit,
+    combine_scale,
+    contact_ratios,
+    fill_frames,
+    find_profile,
+    gravity_ratio,
+    load_camera_profiles,
+)
+
+CENTER = np.asarray([30.0, 9.0, 6.0])
+
+
+def test_gravity_measures_how_far_a_flying_ball_is() -> None:
+    times = np.arange(24) / 30
+    start, speed = np.asarray([4.0, 6.0, 2.5]), np.asarray([0.5, 5.0, 6.0])
+    path = start + speed * times[:, None] - np.asarray([0, 0, 4.905]) * times[:, None] ** 2
+    away = path - CENTER
+    distance = np.linalg.norm(away, axis=1)
+
+    ratio, error = gravity_ratio(times, CENTER, away / distance[:, None], distance / 0.9, drag=1e-6)
+
+    assert ratio == pytest.approx(0.9, abs=0.01)
+    assert error < 0.05
+
+
+def test_a_hitter_on_the_floor_fixes_the_distance_of_the_ball() -> None:
+    ball = np.asarray([3.0, 12.0, 2.4])
+    raw = np.stack([CENTER + (ball - CENTER) / 0.9] * 3)
+    times = np.arange(3) / 30
+    seen = np.ones(3, np.bool_)
+    near, aside = Hit(2, (12 / 18, 3 / 9)), Hit(2, (3 / 18, 3 / 9))
+
+    ratios = contact_ratios([near, aside], times, raw, seen=seen, center=CENTER, fps=60.0)
+
+    assert ratios == [pytest.approx(0.9, abs=0.01)]
+
+
+def test_one_doubtful_contact_hardly_moves_the_usual_scale() -> None:
+    assert combine_scale([], []) == pytest.approx(0.93)
+    assert 0.93 < combine_scale([1.1], []) < 0.95
+    assert combine_scale([0.88] * 400, []) == pytest.approx(0.88, abs=0.005)
+    assert combine_scale([], [(0.05, 0.3)]) == pytest.approx(0.93)
+
+
+def test_positions_are_bridged_only_across_short_breaks() -> None:
+    times = np.arange(20) / 30
+    points = np.column_stack([np.full(20, 3.0), np.arange(20.0), np.full(20, 2.0)])
+    shown = np.ones(20, np.bool_)
+    shown[8:14] = False
+
+    filled = fill_frames(times, points, shown, 60.0, 40)
+
+    assert filled[1] == pytest.approx((0.5, 3.0, 2.0))
+    assert 14 in filled
+    assert 20 not in filled
+    assert 39 not in filled
+
+
+def test_speed_and_place_at_a_contact() -> None:
+    positions = {frame: (frame * 0.25, 4.0, 2.0) for frame in range(10, 40)}
+    flight = BallFlight(positions, 60.0)
+
+    assert flight.near(9) == (2.5, 4.0, 2.0)
+    assert flight.near(2) is None
+    assert flight.speed_after(12) == pytest.approx(15.0)
+    assert flight.speed_after(39) is None
+
+
+def test_a_camera_is_recognized_from_either_side_of_the_court(tmp_path: Path) -> None:
+    (tmp_path / "cameras").mkdir()
+    content = {"center": [30.0, 9.5, 6.0], "shift": [0.0] * EMBEDDING, "scale": 0.91}
+    (tmp_path / "cameras" / "hall.json").write_text(json.dumps(content))
+    profiles = load_camera_profiles(tmp_path)
+
+    for center in ([30.2, 9.4, 6.1], [-21.2, 8.6, 6.1]):
+        found = find_profile(profiles, np.asarray(center))
+        assert found is not None
+        assert found.scale == pytest.approx(0.91)
+    assert find_profile(profiles, np.asarray([25.0, 9.5, 6.0])) is None
+    assert load_camera_profiles(tmp_path / "none") == ()

@@ -32,8 +32,12 @@ from .unified_perception import (
 
 Image = NDArray[np.uint8]
 PERSON, BALL = 0, 1
-MINIMUM_SCORE = 0.05
-"""Drop near-zero queries early; the provider applies its own detection threshold."""
+MINIMUM_SCORE = 0.1
+DUPLICATE_OVERLAP = 0.75
+"""Two person boxes overlapping more than this describe the same player."""
+SCORE_CALIBRATION = ((0.0, 0.10, 0.15, 0.30, 0.60, 1.0), (0.0, 0.15, 0.42, 0.72, 0.90, 1.0))
+"""The model is right about players at far lower scores than the tracker expects (it starts a
+track at 0.7). Measured on fixed-camera footage by counting players on the calibrated court."""
 COURT_MIDPOINTS = {(0, 1): 10, (9, 0): 11, (8, 9): 12, (3, 4): 13, (4, 5): 14, (5, 6): 15}
 """Predicted midpoint of each court edge that has one."""
 
@@ -58,16 +62,35 @@ def _court60_matrix() -> NDArray[np.float64]:
 COURT60_FROM_17 = _court60_matrix()
 
 
+def distinct_people(boxes: NDArray[np.float32], scores: NDArray[np.float32]) -> NDArray[np.int64]:
+    """Order usable people by score and drop repeated boxes of the same player."""
+    kept: list[int] = []
+    area = np.prod(np.maximum(boxes[:, 2:] - boxes[:, :2], 0), axis=1)
+    for index in np.argsort(-scores, kind="stable"):
+        if scores[index] < MINIMUM_SCORE:
+            break
+        others = boxes[kept]
+        low = np.maximum(others[:, :2], boxes[index, :2])
+        high = np.minimum(others[:, 2:], boxes[index, 2:])
+        shared = np.prod(np.maximum(high - low, 0), axis=1)
+        union = np.maximum(area[kept] + area[index] - shared, 1e-12)
+        if not np.any(shared / union > DUPLICATE_OVERLAP):
+            kept.append(int(index))
+    return np.asarray(kept, np.int64)
+
+
 def to_raw_evidence(item: FramePerception, *, width: int, height: int) -> dict[str, Any]:
     """Translate one frame into the evidence schema shared with the previous model."""
     scale = np.asarray([width, height], np.float32)
-    keep = np.flatnonzero(item.scores >= MINIMUM_SCORE)
+    keep = distinct_people(item.boxes, item.scores)
     people = len(keep)
     slots = item.ball_candidates
     box = np.asarray([9 / 1280, 9 / 720], np.float32)
     raw: dict[str, Any] = {
         "labels": np.concatenate([np.full(people, PERSON), np.full(len(slots), BALL)]),
-        "scores": np.concatenate([item.scores[keep], item.ball_scores]),
+        "scores": np.concatenate(
+            [np.interp(item.scores[keep], *SCORE_CALIBRATION), item.ball_scores]
+        ),
         "boxes": np.concatenate(
             [
                 item.boxes[keep] * np.tile(scale, 2),

@@ -72,6 +72,9 @@ def resolve_track_court_sides(frames: list[FrameObservation]) -> dict[int, str]:
     return resolved
 
 
+BALL_ACTIONS = frozenset({"setting", "digging", "spiking", "blocking"})
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     """Geometry and association thresholds independent of a specific model backend."""
@@ -726,11 +729,20 @@ class AnalysisPipeline:
             return None
         candidates = [
             action
-            for (candidate_frame, candidate_track), action in actions.items()
-            if candidate_track == track_id and abs(candidate_frame - frame_index) <= radius
+            for frame in range(frame_index - radius, frame_index + radius + 1)
+            if (action := actions.get((frame, track_id))) is not None
         ]
         if not candidates:
             return None
+        # One frame is noisy, and the hitter often reads as moving or standing at the exact
+        # contact. Let every frame around it vote among the actions that can touch the ball.
+        votes: dict[str, float] = defaultdict(float)
+        for action in candidates:
+            if action.label in BALL_ACTIONS:
+                votes[action.label] += action.confidence or 0.0
+        if votes:
+            label = max(votes, key=votes.__getitem__)
+            candidates = [action for action in candidates if action.label == label]
         return min(candidates, key=lambda action: abs(action.frame_index - frame_index))
 
     @staticmethod

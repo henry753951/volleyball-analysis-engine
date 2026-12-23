@@ -14,7 +14,9 @@ from volleyball_analysis_engine.multitask_provider import COURT60_WORLD_XY
 from volleyball_analysis_engine.unified_perception import ClipState, FramePerception
 from volleyball_analysis_engine.unified_provider import (
     COURT60_FROM_17,
+    SCORE_CALIBRATION,
     UnifiedObservationProvider,
+    distinct_people,
     motion_lag,
     read_batches,
     to_raw_evidence,
@@ -60,6 +62,23 @@ def test_evidence_uses_source_pixels_and_drops_empty_queries() -> None:
     assert raw["action_labels"].tolist() == [4]
     assert raw["human_keypoints"].shape == (1, 17, 2)
     assert "group_label" not in raw
+
+
+def test_repeated_boxes_of_one_player_are_reported_once() -> None:
+    boxes = np.asarray(
+        [[0, 0, 10, 20], [0, 0, 10, 19], [6, 0, 16, 20], [50, 0, 60, 20]], np.float32
+    )
+    scores = np.asarray([0.5, 0.6, 0.4, 0.02], np.float32)
+
+    assert distinct_people(boxes, scores).tolist() == [1, 2]
+
+
+def test_calibrated_scores_reach_the_tracker_start_threshold() -> None:
+    known, calibrated = SCORE_CALIBRATION
+
+    assert np.all(np.diff(calibrated) > 0)
+    assert np.interp(0.15, known, calibrated) >= Settings().detector_threshold
+    assert np.interp(0.30, known, calibrated) >= 0.7
 
 
 def test_group_activity_is_mapped_by_name_not_by_previous_order() -> None:

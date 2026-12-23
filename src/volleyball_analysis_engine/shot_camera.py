@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any, cast
 import cv2
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import least_squares  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]
+from scipy.optimize import (  # pyright: ignore[reportMissingTypeStubs]
+    least_squares,  # pyright: ignore[reportUnknownVariableType]
+)
 from scipy.sparse import lil_matrix  # pyright: ignore[reportMissingTypeStubs]
 from scipy.spatial.transform import Rotation  # pyright: ignore[reportMissingTypeStubs]
 

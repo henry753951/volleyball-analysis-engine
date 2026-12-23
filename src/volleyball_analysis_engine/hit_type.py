@@ -7,12 +7,13 @@ the ball up. Speeds are image speeds scaled by the hitter's height, so they are 
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import hypot
 
 import numpy as np
 
-from .records import BallObservation, PlayerObservation
+from .records import BallObservation, CourtSide, PlayerObservation
 
 PLAYER_HEIGHT_M = 1.85
 VELOCITY_WINDOW_SECONDS = (0.03, 0.17)
@@ -23,7 +24,23 @@ ATTACK_MAXIMUM_RISE = 0.35
 ATTACK_REACH = 0.35
 """Lowest contact of an attack, as a fraction of the hitter's box below its top."""
 OVERHEAD_REACH = 0.02
+THIRD_TOUCH_REACH = 0.05
+THIRD_TOUCH_MAXIMUM_RISE = 3.0
+"""After a set, an overhead touch that does not send the ball up is an attack, even if blocked."""
 SET_INCOMING_SPEED = 8.0
+FINGER_DISTANCE = 0.13
+"""A set ball lies on the fingers; a bumped ball is on the forearm, farther from the hand."""
+FINGER_REACH = 0.15
+OUT_OF_REACH = 0.4
+SLOWEST_TOUCH_SPEED = 5.5
+"""A ball beyond everybody's hands that comes off slower than this hit the floor or the net."""
+RECEPTION_SECONDS = 2.0
+LONGEST_FLIGHT_SECONDS = 4.0
+"""No ball in play stays in the air longer; what happens before such a gap precedes the serve."""
+LONGEST_TOSS_SECONDS = 2.0
+END_LINE_MARGIN = 0.15
+"""Share of the court length; a jump server takes off behind the line and lands inside."""
+SERVICE_REACH = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +86,57 @@ def measure_ball_motion(
     )
 
 
-def refine_hit_type(label: str, motion: BallMotion | None, *, receives_serve: bool) -> str:
+def first_touch_in_play(touches: Sequence[tuple[float, int]]) -> int:
+    """Index of the first of these (second, player) touches that belongs to the rally.
+
+    Before it the server bounces and tosses the ball. No ball in play flies as long as the pause
+    after bouncing it, and nobody may play it twice in a row, so a first touch by the same player
+    is the toss.
+    """
+    start = 0
+    while start + 1 < len(touches):
+        (first, tosser), (second, hitter) = touches[start], touches[start + 1]
+        tossed = tosser == hitter and second - first <= LONGEST_TOSS_SECONDS
+        if not tossed and second - first <= LONGEST_FLIGHT_SECONDS:
+            break
+        start += 1
+    return start
+
+
+def is_touch(motion: BallMotion | None, hand_distance: float | None) -> bool:
+    """Tell a touch from a ball that bounced off the floor or the net near somebody."""
+    if motion is None or motion.outgoing is None or hand_distance is None:
+        return True
+    return hand_distance <= OUT_OF_REACH or hypot(*motion.outgoing) >= SLOWEST_TOUCH_SPEED
+
+
+def is_serve(motion: BallMotion | None, court_x: float | None) -> bool:
+    """Tell whether the first touch of a rally is the serve.
+
+    The model has no service class and calls serves anything. A serve is played overhead near the
+    end line; receivers stand deeper in the court or play the ball low.
+    """
+    near_end_line = court_x is None or not END_LINE_MARGIN < court_x < 1.0 - END_LINE_MARGIN
+    return near_end_line and (motion is None or motion.reach <= SERVICE_REACH)
+
+
+def next_side(side: CourtSide, label: str) -> CourtSide:
+    """Side of the net that plays the ball after this touch, unless something unusual happens."""
+    if side == "unknown" or label not in {"serving", "digging", "setting", "spiking"}:
+        return "unknown"
+    if label in {"digging", "setting"}:
+        return side
+    return "right" if side == "left" else "left"
+
+
+def refine_hit_type(
+    label: str,
+    motion: BallMotion | None,
+    *,
+    receives_serve: bool,
+    follows_set: bool = False,
+    hand_distance: float | None = None,
+) -> str:
     """Return the hit type supported by both the body and the ball."""
     if motion is None or motion.outgoing is None:
         return label
@@ -82,14 +149,22 @@ def refine_hit_type(label: str, motion: BallMotion | None, *, receives_serve: bo
         and motion.reach <= ATTACK_REACH
     ):
         return "spiking"
+    if (
+        follows_set
+        and label != "blocking"
+        and motion.reach <= THIRD_TOUCH_REACH
+        and rise <= THIRD_TOUCH_MAXIMUM_RISE
+    ):
+        return "spiking"
     if receives_serve:
         # The first touch after the serve is a reception, also when it is played overhead.
         return "digging" if label == "setting" else label
     # An overhead touch that sends a slow ball up again is a set.
+    on_fingers = hand_distance is not None and hand_distance <= FINGER_DISTANCE
     if (
         label == "digging"
         and rise > 0
-        and motion.reach <= OVERHEAD_REACH
+        and motion.reach <= (FINGER_REACH if on_fingers else OVERHEAD_REACH)
         and motion.incoming is not None
         and hypot(*motion.incoming) <= SET_INCOMING_SPEED
     ):

@@ -64,7 +64,7 @@ class FakeProvider:
         return InferenceResult(
             players=players,
             courts={frame: CourtFrame(frame, True, court_points) for frame in range(3)},
-            balls={frame: BallObservation(frame, (0.18, 0.45), 0.95) for frame in range(3)},
+            balls={frame: BallObservation(frame, (0.18, 0.2), 0.95) for frame in range(3)},
             actions={(0, 1): ActionObservation(0, 1, "setting", 0.88)},
             frame_count=3,
             frame_width=100,

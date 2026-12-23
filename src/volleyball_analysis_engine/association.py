@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from math import hypot
+from statistics import median
 from typing import Any
 
-from .records import ActionObservation, BallObservation, PersonPoseObservation, PlayerObservation
+from .records import (
+    ActionObservation,
+    BallObservation,
+    CourtSide,
+    PersonPoseObservation,
+    PlayerObservation,
+)
 
 COURT_MIDLINE_X = 0.5
 CONTACT_ACTION_PRIORITY = {"spiking": 0, "passing": 1, "setting": 1, "digging": 2}
 BALL_ACTION_FRAME_TOLERANCE = 3
 POSE_KEYPOINT_CONFIDENCE = 0.3
-POSE_MAX_NORMALIZED_DISTANCE = 0.45
-POSE_MIN_RUNNER_UP_MARGIN = 0.08
-POSE_TEMPORAL_PENALTY = 0.04
-SEGMENT_EPSILON = 1e-12
+HAND_REACH = 0.3
+"""The hand ends this share of the forearm beyond the wrist."""
+HAND_MAXIMUM_DISTANCE = 0.8
+"""In box heights. A fast ball has left the hand by the time the next frame is taken."""
+HAND_WINDOW_SHARE = 0.2
+"""Frames around the contact that are compared, as a share of the search radius."""
+ACTION_WINDOW_SHARE = 0.4
+PLAYING_BONUS = 0.25
+"""Box heights that a player who plays the ball throughout may be farther away than a bystander."""
+TEAM_BONUS = 0.15
+"""Box heights that a player of the team that plays the ball next may be farther away."""
+PLAYING_ACTIONS = frozenset({"spiking", "setting", "digging", "blocking", "falling"})
 
 
 def _empty_evidence() -> dict[str, Any]:
@@ -33,67 +49,44 @@ class HitAssociation:
     confidence: float | None
     evidence: dict[str, Any] = field(default_factory=_empty_evidence)
 
-
-def _point_segment_distance(
-    point: tuple[float, float],
-    start: tuple[float, float],
-    end: tuple[float, float],
-) -> float:
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    denominator = dx * dx + dy * dy
-    if denominator <= SEGMENT_EPSILON:
-        return hypot(point[0] - start[0], point[1] - start[1])
-    projection = min(
-        1.0,
-        max(0.0, ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / denominator),
-    )
-    closest = (start[0] + projection * dx, start[1] + projection * dy)
-    return hypot(point[0] - closest[0], point[1] - closest[1])
+    @property
+    def hand_distance(self) -> float | None:
+        """Box heights between the ball and the nearest hand, when a hand was seen."""
+        best = self.evidence.get("best")
+        return None if best is None else float(best["normalized_distance"])
 
 
-def _arm_distance(
-    ball: BallObservation,
-    pose: PersonPoseObservation,
-) -> tuple[float, dict[str, Any]] | None:
+def _hand_distance(
+    ball: BallObservation, pose: PersonPoseObservation, aspect_ratio: float
+) -> tuple[float, str] | None:
+    """Distance from the ball to the nearer hand in box heights, equal in both directions."""
     if pose.status != "AVAILABLE" or pose.keypoints is None:
         return None
-    x1, y1, x2, y2 = pose.frame_bbox
-    scale = max(hypot(x2 - x1, y2 - y1), 1e-6)
-    candidates: list[tuple[float, str, float, float]] = []
+    height = max(pose.frame_bbox[3] - pose.frame_bbox[1], 1e-6)
+    found: list[tuple[float, str]] = []
     for side, elbow_index, wrist_index in (("left", 7, 9), ("right", 8, 10)):
-        elbow = pose.keypoints[elbow_index]
-        wrist = pose.keypoints[wrist_index]
+        elbow, wrist = pose.keypoints[elbow_index], pose.keypoints[wrist_index]
         if wrist[2] < POSE_KEYPOINT_CONFIDENCE:
             continue
-        wrist_distance = hypot(ball.frame_pos[0] - wrist[0], ball.frame_pos[1] - wrist[1])
-        candidates.append((wrist_distance, f"{side}_wrist", wrist[2], elbow[2]))
-        if elbow[2] >= POSE_KEYPOINT_CONFIDENCE:
-            candidates.append(
-                (
-                    _point_segment_distance(
-                        ball.frame_pos,
-                        (elbow[0], elbow[1]),
-                        (wrist[0], wrist[1]),
-                    ),
-                    f"{side}_forearm",
-                    wrist[2],
-                    elbow[2],
-                )
-            )
-    if not candidates:
-        return None
-    distance, geometry, wrist_confidence, elbow_confidence = min(candidates)
-    return distance / scale, {
-        "geometry": geometry,
-        "raw_video_distance": distance,
-        "bbox_diagonal": scale,
-        "wrist_confidence": wrist_confidence,
-        "elbow_confidence": elbow_confidence,
-        "bbox_source": pose.bbox_source,
-    }
+        reach = HAND_REACH if elbow[2] >= POSE_KEYPOINT_CONFIDENCE else 0.0
+        x = wrist[0] + reach * (wrist[0] - elbow[0])
+        y = wrist[1] + reach * (wrist[1] - elbow[1])
+        distance = hypot((ball.frame_pos[0] - x) * aspect_ratio, ball.frame_pos[1] - y) / height
+        found.append((distance, f"{side}_hand"))
+    return min(found, default=None)
 
 
-def _pose_candidate(
+def _playing_share(
+    actions: dict[tuple[int, int], ActionObservation], track_id: int, frames: range
+) -> float:
+    """Share of the frames in which the model sees this player play the ball."""
+    seen = (actions.get((frame, track_id)) for frame in frames)
+    return sum(item is not None and item.label.lower() in PLAYING_ACTIONS for item in seen) / len(
+        frames
+    )
+
+
+def _hand_candidate(
     *,
     anchor_frame: int,
     lower_frame: int,
@@ -103,81 +96,82 @@ def _pose_candidate(
     players: dict[int, tuple[PlayerObservation, ...]],
     poses: dict[int, tuple[PersonPoseObservation, ...]],
     actions: dict[tuple[int, int], ActionObservation],
+    aspect_ratio: float,
+    expected_side: CourtSide,
 ) -> tuple[HitAssociation | None, dict[str, Any]]:
-    ball = _nearest_ball(
-        balls,
-        anchor_frame,
-        lower_frame=lower_frame,
-        upper_frame=upper_frame,
-        max_distance=search_radius,
-    )
-    if ball is None:
+    """Choose the player whose hand is at the ball, compared within the same frames.
+
+    Two players at the net are often equally near in the picture. Then the one who is seen playing
+    the ball, or whose team has the ball, counts as nearer.
+    """
+    radius = max(1, round(search_radius * HAND_WINDOW_SHARE))
+    seen = [
+        frame
+        for frame in _nearby_frames(
+            anchor_frame, lower_frame=lower_frame, upper_frame=upper_frame, radius=search_radius
+        )
+        if frame in balls
+    ]
+    if not seen:
         return None, {"pose_fallback_reason": "ball_missing_in_pose_window"}
-    ranked: list[tuple[float, float, PlayerObservation, int, dict[str, Any]]] = []
-    for frame_index in _nearby_frames(
-        anchor_frame,
-        lower_frame=lower_frame,
-        upper_frame=upper_frame,
-        radius=search_radius,
-    ):
-        player_by_track = {player.track_id: player for player in players.get(frame_index, ())}
-        for pose in poses.get(frame_index, ()):
-            player = player_by_track.get(pose.track_id)
-            if player is None:
+    frames = [frame for frame in seen if abs(frame - anchor_frame) <= radius] or seen[:1]
+    distances: dict[int, list[tuple[float, str]]] = defaultdict(list)
+    observed: dict[int, PlayerObservation] = {}
+    for frame in frames:
+        in_frame = {player.track_id: player for player in players.get(frame, ())}
+        for pose in poses.get(frame, ()):
+            player = in_frame.get(pose.track_id)
+            measured = _hand_distance(balls[frame], pose, aspect_ratio)
+            if player is None or measured is None:
                 continue
-            measured = _arm_distance(ball, pose)
-            if measured is None:
-                continue
-            spatial_distance, evidence = measured
-            temporal_offset = abs(frame_index - ball.frame_index)
-            action = actions.get((frame_index, player.source_track_id))
-            action_bonus = (
-                0.03
-                if action is not None and action.label.lower() in CONTACT_ACTION_PRIORITY
-                else 0.0
-            )
-            rank_score = spatial_distance + temporal_offset * POSE_TEMPORAL_PENALTY - action_bonus
-            ranked.append(
-                (
-                    rank_score,
-                    spatial_distance,
-                    player,
-                    frame_index,
-                    {
-                        **evidence,
-                        "track_id": player.track_id,
-                        "pose_frame_index": frame_index,
-                        "ball_frame_index": ball.frame_index,
-                        "temporal_offset": temporal_offset,
-                        "action_label": None if action is None else action.label,
-                        "action_bonus": action_bonus,
-                        "normalized_distance": spatial_distance,
-                        "rank_score": rank_score,
-                    },
-                )
-            )
-    if not ranked:
+            distances[pose.track_id].append(measured)
+            observed.setdefault(pose.track_id, player)
+    if not distances:
         return None, {"pose_fallback_reason": "no_reliable_arm_keypoints"}
-    ranked.sort(key=lambda candidate: (candidate[0], candidate[2].track_id, candidate[3]))
-    best = ranked[0]
-    runner_up = next(
-        (candidate for candidate in ranked[1:] if candidate[2].track_id != best[2].track_id), None
-    )
-    margin = None if runner_up is None else runner_up[0] - best[0]
+    span = max(1, round(search_radius * ACTION_WINDOW_SHARE))
+    around = range(anchor_frame - span, anchor_frame + span + 1)
+    ranked: list[tuple[float, int, dict[str, Any]]] = []
+    for track_id, values in distances.items():
+        distance = median(value for value, _ in values)
+        playing = _playing_share(actions, observed[track_id].source_track_id, around)
+        of_team = expected_side != "unknown" and observed[track_id].court_side == expected_side
+        score = distance - PLAYING_BONUS * playing - TEAM_BONUS * of_team
+        ranked.append(
+            (
+                score,
+                track_id,
+                {
+                    "track_id": track_id,
+                    "geometry": min(values)[1],
+                    "normalized_distance": distance,
+                    "playing_share": playing,
+                    "expected_team": of_team,
+                    "rank_score": score,
+                    "pose_frame_index": observed[track_id].frame_index,
+                },
+            )
+        )
+    ranked.sort(key=lambda item: item[:2])
+    _, track_id, best = ranked[0]
     audit = {
-        "pose_recipe": "coco17-hand-forearm-association-v1",
-        "absolute_distance_gate": POSE_MAX_NORMALIZED_DISTANCE,
-        "runner_up_margin_gate": POSE_MIN_RUNNER_UP_MARGIN,
-        "best": best[4],
-        "runner_up": None if runner_up is None else runner_up[4],
-        "runner_up_margin": margin,
+        "pose_recipe": "coco17-hand-at-ball-v2",
+        "absolute_distance_gate": HAND_MAXIMUM_DISTANCE,
+        "best": best,
+        "runner_up": ranked[1][2] if len(ranked) > 1 else None,
+        "runner_up_margin": ranked[1][0] - ranked[0][0] if len(ranked) > 1 else None,
     }
-    if best[1] > POSE_MAX_NORMALIZED_DISTANCE:
+    distance = best["normalized_distance"]
+    if distance > HAND_MAXIMUM_DISTANCE:
         return None, {**audit, "pose_fallback_reason": "outside_distance_gate"}
-    if margin is not None and margin < POSE_MIN_RUNNER_UP_MARGIN:
-        return None, {**audit, "pose_fallback_reason": "ambiguous_runner_up"}
-    confidence = max(0.0, min(1.0, 1.0 - best[1] / POSE_MAX_NORMALIZED_DISTANCE))
-    return HitAssociation(ball, best[2], best[3], "pose_hand_nearest", confidence, audit), audit
+    player = observed[track_id]
+    return HitAssociation(
+        balls[seen[0]],
+        player,
+        player.frame_index,
+        "pose_hand_nearest",
+        1.0 - distance / HAND_MAXIMUM_DISTANCE,
+        audit,
+    ), audit
 
 
 def _iou(
@@ -345,13 +339,14 @@ def associate_hit(
     frame_width: int,
     frame_height: int,
     action_search_radius: int,
+    expected_side: CourtSide = "unknown",
 ) -> HitAssociation:
     """Resolve a hitter from reusable pose evidence, then degrade deterministically."""
     lower_frame = max(0, previous_anchor_frame + 1)
     upper_frame = max(lower_frame, next_anchor_frame - 1)
     pose_audit: dict[str, Any]
     if poses:
-        pose_match, pose_audit = _pose_candidate(
+        pose_match, pose_audit = _hand_candidate(
             anchor_frame=anchor_frame,
             lower_frame=lower_frame,
             upper_frame=upper_frame,
@@ -360,6 +355,8 @@ def associate_hit(
             players=players,
             poses=poses,
             actions=actions,
+            aspect_ratio=frame_width / frame_height,
+            expected_side=expected_side,
         )
         if pose_match is not None:
             return pose_match

@@ -47,6 +47,18 @@ lower scores than the tracker expects, so the provider calibrates them before tr
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
 moment in which the hands hide the ball, and a stray detection does not create a contact.
 
+## Who hit the ball, and how
+
+The hitter is the player whose hand is at the ball, compared within the same frames. When several
+hands are near, being seen playing the ball and being on the team that has it count in favour.
+
+The hit type starts from the hitter's action at the contact. The model has no service class and
+often confuses sets with digs, so the ball and the rules of the game correct it: a serve is played
+overhead near the end line, the next touch is its reception, a set ball lies on the fingers, and an
+overhead touch after a set that does not send the ball up is an attack. A slow ball out of reach of
+every hand bounced off the floor or the net, and bouncing or tossing before the serve is ignored.
+Blocks are still often reported as sets.
+
 ## Positions of jumping players
 
 A picture point becomes a court position by assuming that it lies on the floor, so a jumping

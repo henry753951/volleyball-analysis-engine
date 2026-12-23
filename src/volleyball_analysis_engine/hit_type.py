@@ -40,7 +40,7 @@ LONGEST_FLIGHT_SECONDS = 4.0
 LONGEST_TOSS_SECONDS = 2.0
 END_LINE_MARGIN = 0.15
 """Share of the court length; a jump server takes off behind the line and lands inside."""
-SERVICE_REACH = 0.05
+SERVICE_REACH = 0.15
 
 
 @dataclass(frozen=True, slots=True)

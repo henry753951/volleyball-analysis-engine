@@ -100,6 +100,7 @@ def test_a_ball_on_the_fingers_is_set_and_on_the_forearm_is_dug(
         (1.05, -0.1, True),
         (0.88, -0.1, True),
         (0.3, -0.04, False),
+        (0.01, 0.12, True),
         (0.05, 0.3, False),
         (None, 0.0, True),
         (None, 0.3, False),

@@ -47,6 +47,14 @@ lower scores than the tracker expects, so the provider calibrates them before tr
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
 moment in which the hands hide the ball, and a stray detection does not create a contact.
 
+## Courts of fixed cameras
+
+Neither model finds the court from a corner camera. A camera that does not move can be measured
+once instead: `scripts/add_fixed_court.py` stores its background features and court in
+`VOLLYAI_FIXED_COURT_ROOT`. A clip whose background matches that camera from its first to its last
+frame takes over the measured court; every other clip keeps the court of the model. Moving a
+camera requires a new entry. Entries hold no picture.
+
 ## Rally scan
 
 `RALLY_SCAN` finds rally boundaries in continuous footage before any rally has been marked. It

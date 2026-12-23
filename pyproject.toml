@@ -1,6 +1,6 @@
 [project]
 name = "volleyball-analysis-engine"
-version = "2.1.0"
+version = "2.2.0"
 description = "Outbound AI worker for volleyball-monitoring-ai"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -94,6 +94,7 @@ ignore = ["COM812", "CPY001", "D203", "D213", "PLR0913", "TC001", "TC002", "TC00
 "src/volleyball_analysis_engine/rally_scan.py" = ["PLC0415", "SLF001"]
 "src/volleyball_analysis_engine/unified_perception.py" = ["PLC0415", "PLR0915", "PLR0917", "SLF001"]
 "src/volleyball_analysis_engine/unified_provider.py" = ["PLC0415", "SLF001"]
+"scripts/add_fixed_court.py" = ["T201"]
 "tests/**/*.py" = ["D103", "FBT003", "PLR2004", "S101"]
 "src/volleyball_analysis_engine/artifacts.py" = ["C901", "EM101", "EM102", "TRY003"]
 "src/volleyball_analysis_engine/cli.py" = ["EM101", "EM102", "T201", "TRY003"]

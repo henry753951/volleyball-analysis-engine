@@ -32,6 +32,7 @@ services:
       VOLLYAI_ANALYSIS_MODEL: ${VOLLYAI_ANALYSIS_MODEL:-multitask}
       VOLLYAI_RALLY_SCAN_ENABLED: ${VOLLYAI_RALLY_SCAN_ENABLED:-false}
       VOLLYAI_RALLY_SCAN_ROOT: /models/rally_scan
+      VOLLYAI_FIXED_COURT_ROOT: /models/rally_scan/courts
       VOLLYAI_PREWARM_MODELS: ${VOLLYAI_PREWARM_MODELS:-true}
       VOLLYAI_WRITE_DEBUG_ARTIFACTS: ${VOLLYAI_WRITE_DEBUG_ARTIFACTS:-false}
       VOLLYAI_SMP_ROOT: /models/selective-mask-propagation

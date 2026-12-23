@@ -23,6 +23,7 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.provider_work import ProviderWorkKind
 
 from .config import Settings
+from .fixed_court import FixedCourtLibrary
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
 from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
@@ -634,6 +635,7 @@ async def run_worker(settings: Settings) -> None:
 
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
     """Build the single model pipeline shared by online and offline entrypoints."""
+    court_library = FixedCourtLibrary.load(settings.fixed_court_root)
     if settings.analysis_model == "unified":
         unified = UnifiedObservationProvider(
             UnifiedPerception(
@@ -653,6 +655,7 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
             local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
             pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
             pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
+            court_library=court_library,
         )
         return AnalysisPipeline(unified, PipelineConfig())
     provider = VolleyballMultitaskObservationProvider(
@@ -674,5 +677,6 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
         local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
         pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
         pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
+        court_library=court_library,
     )
     return AnalysisPipeline(provider, PipelineConfig())

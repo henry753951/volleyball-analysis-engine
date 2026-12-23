@@ -25,6 +25,7 @@ from scipy.ndimage import (  # pyright: ignore[reportMissingTypeStubs]
 from .records import FrameObservation, PlayerObservation
 
 Array = NDArray[np.float64]
+PEAK_QUANTILE = 0.8
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,11 +68,12 @@ def airborne_frames(
     head = _rise(tops, heights, fps, config)
     edges = np.flatnonzero(np.diff(np.concatenate([[0], rise > config.edge_rise, [0]])))
     for start, stop in edges.reshape(-1, 2).tolist():
-        peak = float(rise[start:stop].max())
+        # The box may flicker for a few frames; the height of a jump is what most of it shows.
+        peak = float(np.quantile(rise[start:stop], PEAK_QUANTILE))
         # A jump that is cut off by the end of the track has no second foothold.
         complete = start > 0 and stop < count
         plausible = config.minimum_rise < peak < config.maximum_rise
-        whole_body = float(head[start:stop].max()) >= config.head_share * peak
+        whole_body = float(np.quantile(head[start:stop], PEAK_QUANTILE)) >= config.head_share * peak
         # The box may flicker at one end of a real jump, but it does not step at both ends.
         high = np.flatnonzero(rise[start:stop] >= peak / 2)
         onset = max(int(high[0]), stop - start - 1 - int(high[-1])) / fps

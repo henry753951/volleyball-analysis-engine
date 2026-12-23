@@ -47,6 +47,13 @@ lower scores than the tracker expects, so the provider calibrates them before tr
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
 moment in which the hands hide the ball, and a stray detection does not create a contact.
 
+## Positions of jumping players
+
+A picture point becomes a court position by assuming that it lies on the floor, so a jumping
+player used to move about two metres away from the camera. A jump is now recognized by the feet
+and the head rising together, gradually, for up to a second. Its frames take the straight line
+between take-off and landing. A jump that the track does not see to its end is left as it is.
+
 ## Courts of fixed cameras
 
 Neither model finds the court from a corner camera. A camera that does not move can be measured

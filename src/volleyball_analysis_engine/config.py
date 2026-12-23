@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.1.0+unified-v1"
+    provider_build_id: str = "volleyball-analysis-engine/2.2.0+unified-v1"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     device: str = "cuda:0"
@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     rally_scan_enabled: bool = False
     # Host-provided perception code and weights; never packaged with this repository.
     rally_scan_root: Path = Path(".models/rally_scan")
+    # Measured courts of known fixed cameras, one .npz per camera. Missing directory: feature off.
+    fixed_court_root: Path = Path(".models/rally_scan/courts")
     rally_scan_batch_size: int = Field(default=8, ge=1, le=64)
     reid_feature_batch_size: int = Field(default=32, ge=1, le=256)
     reid_feature_candidate_frames: int = Field(default=60, ge=6, le=240)

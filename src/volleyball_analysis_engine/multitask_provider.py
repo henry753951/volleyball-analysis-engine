@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import AIJobRequest
 
 from .ball_tracking import BallTrajectoryTracker
+from .fixed_court import CourtMatch, FixedCourtLibrary, project
 from .inference import (
     HarmonicMeanTracker,
     InferenceResult,
@@ -61,6 +62,7 @@ COURT_DENSE_EDGE_BASE_PAIRS = (
 )
 COCO17_KEYPOINT_COUNT = 17
 COURT60_KEYPOINT_COUNT = 60
+FIXED_COURT_CONFIDENCE = 0.95
 
 
 def _sha256(path: Path) -> str:
@@ -105,6 +107,27 @@ def _court_world_points() -> tuple[tuple[float, float], ...]:
 COURT60_WORLD_XY = _court_world_points()
 
 
+def fixed_court_frame(
+    match: CourtMatch, frame_index: int, *, width: int, height: int
+) -> CourtFrame:
+    """Report the measured court of a recognized camera; points outside the picture stay empty."""
+    positions = project(match.court_to_image, np.asarray(COURT60_WORLD_XY, dtype=np.float64))
+    return CourtFrame(
+        frame_index=frame_index,
+        available=True,
+        keypoints=tuple(
+            CourtKeypoint(
+                index=index,
+                frame_pos_px=(float(x) * width, float(y) * height) if visible else None,
+                confidence=FIXED_COURT_CONFIDENCE if visible else 0.0,
+                world_pos_m=COURT60_WORLD_XY[index],
+            )
+            for index, (x, y) in enumerate(positions)
+            for visible in [0.0 <= x <= 1.0 and 0.0 <= y <= 1.0]
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class FrameEvidence:
     """Model output of one source frame together with the pixels used for tracking crops."""
@@ -146,6 +169,7 @@ class VolleyballMultitaskObservationProvider:
         local_sam3_timeout_seconds: int = 1800,
         pose_keypoint_confidence: float = 0.3,
         pose_minimum_keypoints: int = 4,
+        court_library: FixedCourtLibrary | None = None,
     ) -> None:
         """Configure model assets, temporal batching and run-local tracking."""
         self.sdk_root = sdk_root
@@ -163,6 +187,7 @@ class VolleyballMultitaskObservationProvider:
         self.smp_root = smp_root
         self.pose_keypoint_confidence = pose_keypoint_confidence
         self.pose_minimum_keypoints = pose_minimum_keypoints
+        self.court_library = court_library or FixedCourtLibrary(())
         self._predictor: Any = None
         self._schema_names: tuple[str, ...] = ()
         self._action_names: tuple[str, ...] = ()
@@ -249,6 +274,7 @@ class VolleyballMultitaskObservationProvider:
         load_seconds = perf_counter() - load_started
         expected_frames = int(job.clip.video.total_frames)
         fps = float(job.clip.video.fps.num) / float(job.clip.video.fps.den)
+        fixed_court = self.court_library.match_clip(clip_path)
         tracker: Any = None
         ball_tracker = BallTrajectoryTracker()
         players: dict[int, tuple[PlayerObservation, ...]] = {}
@@ -279,7 +305,11 @@ class VolleyballMultitaskObservationProvider:
             players[frame_index] = frame_players
             poses[frame_index] = frame_poses
             actions.update({(item.frame_index, item.track_id): item for item in frame_actions})
-            court = self._court(raw, frame_index)
+            court = (
+                self._court(raw, frame_index)
+                if fixed_court is None
+                else fixed_court_frame(fixed_court, frame_index, width=width, height=height)
+            )
             if court is not None:
                 courts[frame_index] = court
             ball = self._ball(raw, frame_index, width, height, ball_tracker)
@@ -338,7 +368,11 @@ class VolleyballMultitaskObservationProvider:
             fps=fps,
             metadata={
                 "detector": self.source_name,
-                "court_detector": f"{self.source_name}-court60",
+                "court_detector": (
+                    f"{self.source_name}-court60"
+                    if fixed_court is None
+                    else f"fixed-camera:{fixed_court.name}"
+                ),
                 "action_source": self.source_name,
                 "group_activity_source": self.source_name,
                 "tracker": (

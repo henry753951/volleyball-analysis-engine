@@ -82,11 +82,12 @@ def refine_hit_type(label: str, motion: BallMotion | None, *, receives_serve: bo
         and motion.reach <= ATTACK_REACH
     ):
         return "spiking"
-    # An overhead touch that sends a slow ball up again is a set, except for the first touch
-    # after the serve, which is a reception however it is played.
+    if receives_serve:
+        # The first touch after the serve is a reception, also when it is played overhead.
+        return "digging" if label == "setting" else label
+    # An overhead touch that sends a slow ball up again is a set.
     if (
         label == "digging"
-        and not receives_serve
         and rise > 0
         and motion.reach <= OVERHEAD_REACH
         and motion.incoming is not None

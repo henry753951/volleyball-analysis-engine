@@ -33,10 +33,11 @@ def test_ball_motion_decides_between_attack_set_and_dig(
     assert refine_hit_type(label, motion, receives_serve=False) == expected
 
 
-def test_first_touch_after_the_serve_stays_a_reception() -> None:
+@pytest.mark.parametrize("label", ["digging", "setting"])
+def test_first_touch_after_the_serve_is_a_reception(label: str) -> None:
     motion = BallMotion((1, 3), (1, -4), -0.02)
 
-    assert refine_hit_type("digging", motion, receives_serve=True) == "digging"
+    assert refine_hit_type(label, motion, receives_serve=True) == "digging"
 
 
 def test_unknown_motion_keeps_the_label() -> None:

@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from volleyball_analysis_engine.hit_type import BallMotion, measure_ball_motion, refine_hit_type
+from volleyball_analysis_engine.hit_type import (
+    BallMotion,
+    first_touch_in_play,
+    is_serve,
+    is_touch,
+    measure_ball_motion,
+    next_side,
+    refine_hit_type,
+)
 from volleyball_analysis_engine.records import BallObservation, PlayerObservation
 
 
@@ -70,3 +78,84 @@ def test_speed_is_scaled_by_the_height_of_the_hitter() -> None:
     assert motion.outgoing == pytest.approx((0, 18.5), abs=1e-6)
     assert motion.incoming == pytest.approx((0, 0), abs=1e-6)
     assert motion.reach == pytest.approx(0)
+
+
+@pytest.mark.parametrize(
+    ("hand_distance", "expected"), [(0.05, "setting"), (0.2, "digging"), (None, "digging")]
+)
+def test_a_ball_on_the_fingers_is_set_and_on_the_forearm_is_dug(
+    hand_distance: float | None, expected: str
+) -> None:
+    motion = BallMotion((1, 5), (1, -5), 0.05)
+
+    label = refine_hit_type("digging", motion, receives_serve=False, hand_distance=hand_distance)
+
+    assert label == expected
+
+
+@pytest.mark.parametrize(
+    ("court_x", "reach", "expected"),
+    [
+        (-0.1, 0.0, True),
+        (1.05, -0.1, True),
+        (0.88, -0.1, True),
+        (0.3, -0.04, False),
+        (0.05, 0.3, False),
+        (None, 0.0, True),
+        (None, 0.3, False),
+    ],
+)
+def test_a_serve_is_played_overhead_near_the_end_line(
+    court_x: float | None, reach: float, *, expected: bool
+) -> None:
+    assert is_serve(BallMotion((1, 1), (12, -2), reach), court_x) is expected
+
+
+def test_a_slow_ball_out_of_reach_touched_the_floor_or_the_net() -> None:
+    slow = BallMotion((3, 5), (3, -3.5), 0.4)
+    fast = BallMotion((1, 5), (15, 5), -0.1)
+
+    assert not is_touch(slow, 0.6)
+    assert is_touch(slow, 0.2)
+    assert is_touch(fast, 0.6)
+    assert is_touch(slow, None)
+
+
+@pytest.mark.parametrize(
+    ("follows_set", "outgoing", "expected"),
+    [(True, (4, -1), "spiking"), (True, (2, -6), "setting"), (False, (4, -1), "setting")],
+)
+def test_a_blocked_attack_after_a_set_stays_an_attack(
+    outgoing: tuple[float, float], expected: str, *, follows_set: bool
+) -> None:
+    motion = BallMotion((1, 4), outgoing, 0.0)
+
+    label = refine_hit_type("setting", motion, receives_serve=False, follows_set=follows_set)
+
+    assert label == expected
+
+
+def test_the_ball_stays_with_a_team_until_it_is_served_or_attacked() -> None:
+    assert next_side("left", "setting") == "left"
+    assert next_side("right", "digging") == "right"
+    assert next_side("left", "serving") == "right"
+    assert next_side("right", "spiking") == "left"
+    assert next_side("left", "blocking") == "unknown"
+    assert next_side("unknown", "setting") == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("touches", "first"),
+    [
+        ([(0.0, 5), (8.0, 1), (9.0, 1), (10.0, 2)], 2),
+        ([(8.0, 1), (9.0, 2), (10.0, 3)], 0),
+        # The server digs the return after a reception that was not seen.
+        ([(8.0, 1), (11.0, 1)], 0),
+        ([(8.0, 1)], 0),
+        ([], 0),
+    ],
+)
+def test_the_rally_starts_after_bouncing_and_tossing(
+    touches: list[tuple[float, int]], first: int
+) -> None:
+    assert first_touch_in_play(touches) == first

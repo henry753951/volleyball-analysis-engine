@@ -1,9 +1,12 @@
 """Action-aware hitter association regression tests."""
 
+import pytest
+
 from volleyball_analysis_engine.association import HitAssociation, associate_hit
 from volleyball_analysis_engine.records import (
     ActionObservation,
     BallObservation,
+    CourtSide,
     PersonPoseObservation,
     PlayerObservation,
 )
@@ -28,6 +31,7 @@ def associate(
     actions: dict[tuple[int, int], ActionObservation],
     poses: dict[int, tuple[PersonPoseObservation, ...]] | None = None,
     ball_position: tuple[float, float] = (0.50, 0.45),
+    expected_side: CourtSide = "unknown",
 ) -> HitAssociation:
     return associate_hit(
         anchor_frame=anchor,
@@ -41,6 +45,7 @@ def associate(
         frame_width=1920,
         frame_height=1080,
         action_search_radius=6,
+        expected_side=expected_side,
     )
 
 
@@ -131,14 +136,18 @@ def test_reliable_hand_pose_wins_before_action_and_bbox_fallbacks() -> None:
     assert result.player is not None
     assert result.player.track_id == 1
     assert result.mode == "pose_hand_nearest"
-    assert result.evidence["best"]["geometry"] in {"left_wrist", "left_forearm"}
+    assert result.evidence["best"]["geometry"] == "left_hand"
+    assert result.hand_distance is not None
 
 
-def test_ambiguous_pose_abstains_and_records_the_bbox_fallback_reason() -> None:
+def test_of_two_equally_near_hands_the_one_playing_the_ball_wins() -> None:
     result = associate(
         anchor=10,
         players={10: (player(10, 1), player(10, 2))},
-        actions={(10, 2): ActionObservation(10, 2, "spiking", 0.99)},
+        actions={
+            (10, 1): ActionObservation(10, 1, "standing", 0.99),
+            (10, 2): ActionObservation(10, 2, "spiking", 0.99),
+        },
         poses={
             10: (
                 pose(10, 1, wrist=(0.49, 0.45)),
@@ -149,5 +158,72 @@ def test_ambiguous_pose_abstains_and_records_the_bbox_fallback_reason() -> None:
 
     assert result.player is not None
     assert result.player.track_id == 2
-    assert result.mode == "action_spiking_ball_iou"
-    assert result.evidence["pose_fallback_reason"] == "ambiguous_runner_up"
+    assert result.mode == "pose_hand_nearest"
+
+
+def test_hand_distance_is_the_same_in_both_picture_directions() -> None:
+    # 192 pixels to the side against 162 pixels above: the hand above is nearer.
+    result = associate(
+        anchor=10,
+        players={10: (player(10, 1), player(10, 2))},
+        actions={},
+        poses={
+            10: (
+                pose(10, 1, wrist=(0.60, 0.45)),
+                pose(10, 2, wrist=(0.50, 0.60)),
+            )
+        },
+    )
+
+    assert result.player is not None
+    assert result.player.track_id == 2
+
+
+def test_hands_are_compared_with_the_ball_of_the_same_frame() -> None:
+    frames = range(7, 14)
+    result = associate_hit(
+        anchor_frame=10,
+        previous_anchor_frame=0,
+        next_anchor_frame=30,
+        is_terminal=False,
+        balls={frame: BallObservation(frame, (0.05 * frame, 0.45), 0.95) for frame in frames},
+        players={frame: (player(frame, 1), player(frame, 2)) for frame in frames},
+        actions={},
+        # The second player only reaches where the ball is three frames later.
+        poses={
+            frame: (pose(frame, 1, wrist=(0.52, 0.45)), pose(frame, 2, wrist=(0.65, 0.45)))
+            for frame in frames
+        },
+        frame_width=1920,
+        frame_height=1080,
+        action_search_radius=6,
+    )
+
+    assert result.player is not None
+    assert result.player.track_id == 1
+
+
+def test_a_ball_far_from_every_hand_falls_back_to_the_box() -> None:
+    result = associate(
+        anchor=10,
+        players={10: (player(10, 1),)},
+        actions={},
+        poses={10: (pose(10, 1, wrist=(0.95, 0.10)),)},
+    )
+
+    assert result.mode == "direct_hit_ball_iou"
+    assert result.evidence["pose_fallback_reason"] == "outside_distance_gate"
+
+
+@pytest.mark.parametrize(("side", "hitter"), [("left", 1), ("right", 2)])
+def test_at_the_net_the_team_that_has_the_ball_decides(side: CourtSide, hitter: int) -> None:
+    result = associate(
+        anchor=10,
+        players={10: (player(10, 1), player(10, 2))},
+        actions={},
+        poses={10: (pose(10, 1, wrist=(0.49, 0.45)), pose(10, 2, wrist=(0.51, 0.45)))},
+        expected_side=side,
+    )
+
+    assert result.player is not None
+    assert result.player.track_id == hitter

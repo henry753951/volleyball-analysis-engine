@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -22,17 +23,27 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
-from .association import associate_hit
+from .association import HitAssociation, associate_hit
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .geometry import estimate_homography, project_normalized_frame_point
 from .ground_position import grounded_players, settle_court_positions
-from .hit_type import measure_ball_motion, refine_hit_type
+from .hit_type import (
+    RECEPTION_SECONDS,
+    BallMotion,
+    first_touch_in_play,
+    is_serve,
+    is_touch,
+    measure_ball_motion,
+    next_side,
+    refine_hit_type,
+)
 from .inference import ObservationProvider
 from .records import (
     ActionObservation,
     BallObservation,
     CourtFrame,
+    CourtSide,
     FrameObservation,
     PersonPoseObservation,
     PlayerObservation,
@@ -83,8 +94,6 @@ BALL_ACTIONS = {
     "falling": "digging",
 }
 """Actions that can touch the ball, and the hit type each one stands for."""
-SERVICE_MOTIONS = frozenset({"setting", "spiking"})
-"""The model has no service class; a serve reads as one of these overhead motions."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +102,8 @@ class PipelineConfig:
 
     court_confidence_threshold: float = 0.25
     association_search_seconds: float = 0.25
+    hit_type_seconds: float = 0.1
+    """The hitter's action counts this long before and after the contact."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +530,11 @@ class AnalysisPipeline:
         total_frames = int(job.clip.video.total_frames)
         fps = int(job.clip.video.fps.num) / int(job.clip.video.fps.den)
         action_search_radius = max(3, round(fps * self.config.association_search_seconds))
+        hit_type_radius = max(2, round(fps * self.config.hit_type_seconds))
+
+        motion_at = partial(
+            self._ball_motion, balls, fps=fps, aspect_ratio=frame_width / frame_height
+        )
         human_specs = [
             _EventSpec(
                 anchor=int(point.clip_frame_index),
@@ -533,52 +549,22 @@ class AnalysisPipeline:
             )
             for point in job.key_points
         ]
-        if job.boundaries:
-            first_anchor = int(job.boundaries[0].clip_frame_index)
-            last_anchor = int(job.boundaries[-1].clip_frame_index)
-        else:
-            first_anchor = min(int(point.clip_frame_index) for point in job.key_points)
-            last_anchor = max(int(point.clip_frame_index) for point in job.key_points)
-        proposals = (
+        first_anchor, last_anchor = self._rally_span(job)
+        proposal_specs = (
             []
             if human_specs
-            else detect_flight_contacts(
+            else self._proposed_contacts(
+                job,
                 balls,
-                start_frame=first_anchor,
-                end_frame=last_anchor,
+                first_anchor,
+                last_anchor,
                 fps=fps,
                 aspect_ratio=frame_width / frame_height,
             )
         )
-        proposal_specs = [
-            _EventSpec(
-                anchor=proposal.frame_index,
-                key_point_id=str(
-                    uuid5(
-                        NAMESPACE_URL,
-                        f"volleyball-contact:{job.rally_submission_id}:{proposal.frame_index}:v2",
-                    )
-                ),
-                source_key_point_id=None,
-                anchor_origin="ai_detected",
-                marker_kind="contact",
-                is_terminal=False,
-                detection_confidence=proposal.confidence,
-                point=None,
-                detection={
-                    "method": "piecewise_ball_flight_v3",
-                    "direction_change": proposal.direction_change,
-                    "acceleration": proposal.acceleration,
-                    "speed_ratio": proposal.speed_ratio,
-                    "model_improvement": proposal.model_improvement,
-                    "prediction_error": proposal.prediction_error,
-                },
-            )
-            for proposal in proposals
-        ]
         human_anchors = sorted(spec.anchor for spec in human_specs)
         contact_suggestions: list[dict[str, Any]] = []
-        validated_proposal_ids: set[str] = set()
+        toucher: dict[str, int] = {}
         for spec in proposal_specs:
             previous_anchor = max(
                 (anchor for anchor in human_anchors if anchor < spec.anchor),
@@ -619,9 +605,13 @@ class AnalysisPipeline:
             # The ball also turns when it hits the floor, the net or a bystander. Somebody next to
             # it only counts as the hitter when the model saw them play the ball.
             plays_ball = action is not None and action.label in BALL_ACTIONS
-            validated = actor is not None and (plays_ball or not actions)
-            if validated:
-                validated_proposal_ids.add(spec.key_point_id)
+            validated = (
+                actor is not None
+                and (plays_ball or not actions)
+                and is_touch(motion_at(spec.anchor, association), association.hand_distance)
+            )
+            if validated and association.player is not None:
+                toucher[spec.key_point_id] = association.player.track_id
             contact_suggestions.append(
                 {
                     "frame_index": str(spec.anchor),
@@ -642,15 +632,18 @@ class AnalysisPipeline:
                     "detection": spec.detection,
                 }
             )
-        validated_proposals = [
-            spec for spec in proposal_specs if spec.key_point_id in validated_proposal_ids
-        ]
+        validated_proposals = [spec for spec in proposal_specs if spec.key_point_id in toucher]
         # An explicit contact list is an operator override. Boundary-only jobs
         # receive physics proposals; jobs carrying any preserved/manual contact
         # keep that exact sequence and do not silently add new AI contacts.
         specs = human_specs or validated_proposals
         specs.sort(key=lambda item: (item.anchor, item.anchor_origin != "human_anchor"))
-        served = False
+        if not human_specs:
+            touches = [(spec.anchor / fps, toucher[spec.key_point_id]) for spec in specs]
+            specs = specs[first_touch_in_play(touches) :]
+        served_at: int | None = None
+        expected_side: CourtSide = "unknown"
+        current_label: str | None = None
         for index, spec in enumerate(specs):
             anchor = spec.anchor
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
@@ -667,7 +660,9 @@ class AnalysisPipeline:
                 frame_width=frame_width,
                 frame_height=frame_height,
                 action_search_radius=action_search_radius,
+                expected_side=expected_side,
             )
+            expected_side, previous_label, current_label = "unknown", current_label, None
             actor = self._actor(
                 association.player, association.observation_frame, association.confidence
             )
@@ -682,29 +677,26 @@ class AnalysisPipeline:
             if actor is not None and association.player is not None:
                 action = self.contact_action(
                     actions,
-                    frame_index=association.observation_frame,
+                    frame_index=anchor,
                     track_id=association.player.source_track_id,
-                    radius=action_search_radius,
+                    radius=hit_type_radius,
+                    fallback_radius=action_search_radius,
                 )
                 if action is not None:
-                    motion = (
-                        None
-                        if association.ball is None
-                        else measure_ball_motion(
-                            balls,
-                            association.player,
-                            anchor_frame=anchor,
-                            contact_ball=association.ball,
-                            fps=fps,
-                            aspect_ratio=frame_width / frame_height,
-                        )
+                    label = self._hit_label(
+                        action.label,
+                        motion_at(anchor, association),
+                        association,
+                        opens_rally=index == 0 and bool(job.boundaries),
+                        receives_serve=served_at is not None
+                        and index == 1
+                        and anchor - served_at <= RECEPTION_SECONDS * fps,
+                        follows_set=previous_label == "setting",
                     )
-                    label = refine_hit_type(
-                        action.label, motion, receives_serve=index == 1 and served
-                    )
-                    if index == 0 and job.boundaries and label in SERVICE_MOTIONS:
-                        label = "serving"
-                        served = True
+                    if label == "serving":
+                        served_at = anchor
+                    expected_side = next_side(association.player.court_side, label)
+                    current_label = label
                     actor["action"] = {
                         "label": label,
                         "taxonomy_id": "volleyball-inference-sdk.actions",
@@ -770,16 +762,121 @@ class AnalysisPipeline:
         return events, contact_suggestions
 
     @staticmethod
+    def _rally_span(job: AIJobRequest) -> tuple[int, int]:
+        """First and last frame of the rally, from its marks or else from its contacts."""
+        marks = job.boundaries or job.key_points
+        frames = [int(mark.clip_frame_index) for mark in marks]
+        if job.boundaries:
+            return frames[0], frames[-1]
+        return min(frames), max(frames)
+
+    @staticmethod
+    def _proposed_contacts(
+        job: AIJobRequest,
+        balls: dict[int, BallObservation],
+        first_anchor: int,
+        last_anchor: int,
+        *,
+        fps: float,
+        aspect_ratio: float,
+    ) -> list[_EventSpec]:
+        """Turn every break of the ball's flight into a contact that still needs a hitter."""
+        return [
+            _EventSpec(
+                anchor=proposal.frame_index,
+                key_point_id=str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        f"volleyball-contact:{job.rally_submission_id}:{proposal.frame_index}:v2",
+                    )
+                ),
+                source_key_point_id=None,
+                anchor_origin="ai_detected",
+                marker_kind="contact",
+                is_terminal=False,
+                detection_confidence=proposal.confidence,
+                point=None,
+                detection={
+                    "method": "piecewise_ball_flight_v3",
+                    "direction_change": proposal.direction_change,
+                    "acceleration": proposal.acceleration,
+                    "speed_ratio": proposal.speed_ratio,
+                    "model_improvement": proposal.model_improvement,
+                    "prediction_error": proposal.prediction_error,
+                },
+            )
+            for proposal in detect_flight_contacts(
+                balls,
+                start_frame=first_anchor,
+                end_frame=last_anchor,
+                fps=fps,
+                aspect_ratio=aspect_ratio,
+            )
+        ]
+
+    @staticmethod
+    def _ball_motion(
+        balls: dict[int, BallObservation],
+        anchor: int,
+        association: HitAssociation,
+        *,
+        fps: float,
+        aspect_ratio: float,
+    ) -> BallMotion | None:
+        if association.player is None or association.ball is None:
+            return None
+        return measure_ball_motion(
+            balls,
+            association.player,
+            anchor_frame=anchor,
+            contact_ball=association.ball,
+            fps=fps,
+            aspect_ratio=aspect_ratio,
+        )
+
+    @staticmethod
+    def _hit_label(
+        model_label: str,
+        motion: BallMotion | None,
+        association: HitAssociation,
+        *,
+        opens_rally: bool,
+        receives_serve: bool,
+        follows_set: bool,
+    ) -> str:
+        """Combine the hitter's action with the ball and the place in the rally."""
+        court = None if association.player is None else association.player.court_pos
+        if opens_rally and is_serve(motion, None if court is None else court[0]):
+            return "serving"
+        return refine_hit_type(
+            model_label,
+            motion,
+            # A rally that opens inside the court opens with the reception of an unseen serve.
+            receives_serve=receives_serve or opens_rally,
+            follows_set=follows_set,
+            hand_distance=association.hand_distance,
+        )
+
+    @staticmethod
     def contact_action(
         actions: dict[tuple[int, int], ActionObservation],
         *,
         frame_index: int | None,
         track_id: int,
         radius: int = 3,
+        fallback_radius: int | None = None,
     ) -> ActionObservation | None:
-        """Return the hit type of one player around a contact, or their nearest action."""
+        """Return the hit type of one player around a contact, or their nearest action.
+
+        The wider fallback only counts when no frame close to the contact shows a ball action.
+        """
         if frame_index is None:
             return None
+        if fallback_radius is not None and not any(
+            (action := actions.get((frame, track_id))) is not None and action.label in BALL_ACTIONS
+            for frame in range(frame_index - radius, frame_index + radius + 1)
+        ):
+            radius = max(radius, fallback_radius)
         candidates = [
             action
             for frame in range(frame_index - radius, frame_index + radius + 1)

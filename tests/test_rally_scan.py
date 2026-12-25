@@ -185,7 +185,8 @@ def test_unreadable_media_fails_the_job(tmp_path: Path) -> None:
 def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A second scan of the same content needs neither its file nor the model."""
     scanner = rally_scan.RallyScanner(tmp_path, device="cpu")
-    scanner._classifier = _classifier(tmp_path / "c.npz")  # noqa: SLF001
+    classifier = _classifier(tmp_path / "c.npz")
+    monkeypatch.setattr(rally_scan, "RallyClassifier", lambda _: classifier)
     seen: list[int] = []
 
     def sample(segments: list[SourceSegment]) -> list[int]:

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
+from math import hypot, inf
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
@@ -43,6 +44,7 @@ from .hit_type import (
 from .inference import InferenceResult, ObservationProvider
 from .jersey_numbers import JerseyNumber, JerseyNumberFinder
 from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
+from .opening import ball_from_other_end, is_at_end_line
 from .records import (
     ActionObservation,
     BallObservation,
@@ -60,6 +62,9 @@ MIN_COURT_SIDE_SHARE = 0.65
 
 
 LOGGER = logging.getLogger(__name__)
+SERVER_MARGIN = 0.02
+"""Share of the court length a player must stand behind the end line to be the server."""
+SERVER_DISTANCE_M = 3.0
 
 
 def _noop_progress(_progress: float, _stage: str) -> None:
@@ -262,6 +267,19 @@ class AnalysisPipeline:
         with self._lifting:
             numbers = self._read_numbers(clip_path, inferred)
             flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
+        if not job.key_points:
+            self._complete_opening(
+                job,
+                events,
+                flight,
+                players_by_frame,
+                source_frame=lambda frame: self._map_frame(
+                    frame, destination_frames - 1, inferred.frame_count
+                ),
+                clip_frame=lambda frame: self._map_frame(
+                    frame, source_last_frame, destination_frames
+                ),
+            )
         if flight is not None:
             self._add_flight(
                 events,
@@ -1030,6 +1048,100 @@ class AnalysisPipeline:
         except Exception:
             LOGGER.exception("ball lifting failed; the analysis continues with the 2D ball")
             return None
+
+    def _complete_opening(
+        self,
+        job: AIJobRequest,
+        events: list[dict[str, Any]],
+        flight: BallFlight | None,
+        players: Mapping[int, tuple[PlayerObservation, ...]],
+        *,
+        source_frame: Callable[[int], int],
+        clip_frame: Callable[[int], int],
+    ) -> None:
+        """Put a serve that was not seen in the picture in front, and never call another touch so."""
+        if not events or not events[0]["actors"]:
+            return
+        first = events[0]
+        action = first["actors"][0].get("action")
+        court = first["actors"][0]["court_pos"]
+        if action is None:
+            return
+        touch = source_frame(int(first["anchor_frame_index"]))
+        ball = None if flight is None else flight.near(touch, seconds=0.1)
+        if flight is None or ball is None:
+            # Nobody but the server plays the ball behind the line and over the net.
+            behind = court is not None and not -SERVER_MARGIN < court["x"] < 1 + SERVER_MARGIN
+            answer = (
+                events[1]["actors"][0]["court_pos"]
+                if len(events) > 1 and events[1]["actors"]
+                else None
+            )
+            if behind and answer is not None and (answer["x"] < 0.5) != (court["x"] < 0.5):  # noqa: PLR2004
+                action["label"] = "serving"
+            return
+        missed = ball_from_other_end(
+            flight.positions, touch_frame=touch, touch_along=ball[0], fps=flight.fps
+        )
+        if missed is None:
+            if is_at_end_line(ball[0]):
+                action["label"] = "serving"
+            return
+        if action["label"] in {"serving", "setting"}:
+            action["label"] = "digging"
+        if missed.frame is None:
+            detection = first["extensions"].get("detection") or {}
+            first["extensions"]["detection"] = {**detection, "serve": "not_seen"}
+            return
+        events.insert(
+            0, self._serve_event(job, clip_frame(missed.frame), missed.frame, flight, players)
+        )
+        for index, event in enumerate(events):
+            event["sequence_index"] = index
+
+    def _serve_event(
+        self,
+        job: AIJobRequest,
+        frame: int,
+        source: int,
+        flight: BallFlight,
+        players: Mapping[int, tuple[PlayerObservation, ...]],
+    ) -> dict[str, Any]:
+        along, across, _height = flight.positions[source]
+        near = [
+            (hypot(player.court_pos[0] * 18 - along, player.court_pos[1] * 9 - across), player)
+            for player in players.get(frame, ())
+            if player.court_pos is not None
+        ]
+        distance, server = min(near, key=lambda item: item[0], default=(inf, None))
+        actor = self._actor(server, frame, None) if distance <= SERVER_DISTANCE_M else None
+        if actor is not None:
+            actor["action"] = {
+                "label": "serving",
+                "taxonomy_id": "volleyball-inference-sdk.actions",
+                "taxonomy_version": "2.0",
+                "confidence": None,
+                "attributes": {"source": "ball_3d"},
+            }
+        name = f"volleyball-contact:{job.rally_submission_id}:{frame}:serve"
+        return {
+            "key_point_id": str(uuid5(NAMESPACE_URL, name)),
+            "source_key_point_id": None,
+            "anchor_origin": "ai_detected",
+            "detection_confidence": None,
+            "sequence_index": 0,
+            "marker_kind": "contact",
+            "is_terminal": False,
+            "anchor_frame_index": str(frame),
+            "resolved_frame_index": str(frame),
+            "association_state": "resolved_single" if actor is not None else "no_player",
+            "actors": [] if actor is None else [actor],
+            "actor_candidates": [],
+            "ball": {"state": "missing"},
+            "representative_court_positions": [],
+            "quality_flags": ["serve_from_ball_3d"],
+            "extensions": {"detection": {"method": "ball_3d_serve"}},
+        }
 
     @staticmethod
     def _add_flight(

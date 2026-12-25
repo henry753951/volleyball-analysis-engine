@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -217,6 +218,11 @@ class NestedPartDescriptorExtractor:
             manifest_path = directory / "manifest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             output_path = directory / "features.npz"
+            # KPR writes logs into its own folder, which is read-only here: give it a view of it.
+            root = directory / "kpr"
+            root.mkdir()
+            for item in self.paths.kpr_root.resolve().iterdir():
+                (root / item.name).symlink_to(item)
             subprocess.run(
                 [
                     str(self.paths.kpr_python),
@@ -224,13 +230,16 @@ class NestedPartDescriptorExtractor:
                     "--manifest",
                     str(manifest_path),
                     "--kpr-root",
-                    str(self.paths.kpr_root),
+                    str(root),
                     "--output",
                     str(output_path),
                     "--batch-size",
                     str(min(32, self.batch_size)),
                 ],
                 check=True,
+                # The official checkpoint holds its training settings next to the weights, which
+                # recent torch versions refuse by default. It lies beside the code that runs here.
+                env={**os.environ, "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1"},
             )
             with np.load(output_path) as cache:
                 plain = np.asarray(cache["plain_embeddings"], dtype=np.float32)

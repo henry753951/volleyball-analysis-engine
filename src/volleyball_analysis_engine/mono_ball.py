@@ -44,6 +44,8 @@ BALL_BOX_M = 0.29
 """Side of the boxes Mono was trained with, about 1.4 ball diameters."""
 PATCH = 640
 ENCODER_BATCH = 64
+CLIPS_TO_KNOW_A_CAMERA = 8
+REMEMBERED_CLIPS = 40
 SAME_CAMERA_M = 0.75
 MAXIMUM_GAP_SECONDS = 0.12
 SAME_TIME = 1e-6
@@ -227,6 +229,8 @@ class MonoBall:
         self._parts: dict[str, Any] = {}
         self._profiles: tuple[CameraProfile, ...] = ()
         self._train_mean = np.zeros(EMBEDDING)
+        self._unknown: list[CameraEvidence] = []
+        """What the last clips said about cameras without a profile."""
 
     def validate_assets(self) -> None:
         """Fail before worker registration when the model is missing."""
@@ -287,6 +291,7 @@ class MonoBall:
             evidence = self._measure(clip, inferred.fps, hits)
             shift = self._train_mean - evidence.identity_sum / evidence.balls
             scale = combine_scale(evidence.contacts, evidence.flights)
+            self._learn(evidence)
         else:
             shift, scale = profile.shift, profile.scale
         final = self._run(clip.tokens, clip.times, clip.reference, shift, scale)
@@ -309,6 +314,33 @@ class MonoBall:
                 "scale_flights": len(evidence.flights),
             },
         )
+
+    def _learn(self, evidence: CameraEvidence) -> None:
+        """Get to know a camera that stays where it is, as in a live match.
+
+        After a few clips its profile is known: later clips need no measuring pass and get the
+        steadier values of all of them.
+        """
+        self._unknown = [*self._unknown, evidence][-REMEMBERED_CLIPS:]
+        same = [
+            item
+            for item in self._unknown
+            if float(np.linalg.norm(item.center - evidence.center)) <= SAME_CAMERA_M
+        ]
+        if len(same) < CLIPS_TO_KNOW_A_CAMERA:
+            return
+        pooled = self.pool(same)
+        self._profiles = (
+            *self._profiles,
+            CameraProfile(
+                f"learned-{len(self._profiles) + 1}",
+                np.asarray(pooled["center"], np.float64),
+                np.asarray(pooled["shift"], np.float64),
+                float(pooled["scale"]),
+            ),
+        )
+        known = {id(item) for item in same}
+        self._unknown = [item for item in self._unknown if id(item) not in known]
 
     def measure(
         self, clip_path: Path, inferred: InferenceResult, hits: Sequence[Hit]

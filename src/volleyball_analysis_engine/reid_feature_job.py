@@ -358,16 +358,21 @@ def _decode_selected(
     selected: dict[int, list[SelectedCrop]] = defaultdict(list)
     frame_index = 0
     while frame_index <= maximum:
-        ok, frame = capture.read()
+        if not capture.grab():
+            break
+        samples = samples_by_frame.get(frame_index, [])
+        ok, frame = capture.retrieve() if samples else (True, None)
         if not ok:
             break
-        for sample in samples_by_frame.get(frame_index, []):
+        for sample in samples:
             box = _padded_box(sample.frame_bbox, padding, width, height)
             if box is None:
                 continue
             crop = cast(
                 "NDArray[np.uint8]",
-                np.ascontiguousarray(frame[box[1] : box[3], box[0] : box[2]]),
+                np.ascontiguousarray(
+                    cast("NDArray[np.uint8]", frame)[box[1] : box[3], box[0] : box[2]]
+                ),
             )
             prompt = _crop_prompt(sample, box, width, height)
             quality, torso = _score_crop(crop, prompt)
@@ -405,6 +410,7 @@ def build_reid_feature_artifacts(
     candidate_count: int = 60,
     top_k: int = 6,
     min_gap: int = 8,
+    use_kpr: bool = True,
 ) -> ReidFeatureArtifacts:
     """Build versioned appearance descriptors without recomputing person pose."""
     for label, payload in (
@@ -546,7 +552,10 @@ def build_reid_feature_artifacts(
         except Exception as error:
             unavailable_for("OSNET", "MODEL_UNAVAILABLE", str(error), list(indices_by_track))
     kpr_modalities = {value for value in ("KPR", "KPR_PROMPT") if value in recipes}
-    if flattened and kpr_modalities:
+    if flattened and not use_kpr:
+        for modality in sorted(kpr_modalities):
+            unavailable_for(modality, "MODEL_UNAVAILABLE", "switched off", list(indices_by_track))
+    elif flattened and kpr_modalities:
         try:
             plain, prompted, _ = nested.encode_kpr_crops(
                 keys=[(crop.track_id, crop.frame_index) for crop in flattened],

@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
+from threading import Lock
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -40,6 +41,7 @@ from .hit_type import (
     refine_hit_type,
 )
 from .inference import InferenceResult, ObservationProvider
+from .jersey_numbers import JerseyNumber, JerseyNumberFinder
 from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
 from .records import (
     ActionObservation,
@@ -146,11 +148,16 @@ class AnalysisPipeline:
         provider: ObservationProvider,
         config: PipelineConfig | None = None,
         mono: MonoBall | None = None,
+        numbers: JerseyNumberFinder | None = None,
     ) -> None:
         """Configure one reusable model-backed analysis pipeline."""
         self.provider = provider
         self.mono = mono
+        self.numbers = numbers
         self.config = config or PipelineConfig()
+        # Both models keep state while they work, so each takes one rally at a time.
+        self._watching = Lock()
+        self._lifting = Lock()
         self.model_name = str(getattr(provider, "source_name", "volleyball-multitask-v2"))
         self.analysis_version = f"{self.model_name}-contact-0.9.0"
 
@@ -198,7 +205,7 @@ class AnalysisPipeline:
             raise RuntimeError(message)
         return AnalysisProviderWorkResult(bundle=execution.bundle, evidence=execution.evidence)
 
-    def _analyze(
+    def _analyze(  # noqa: PLR0915
         self,
         job: AIJobRequest,
         clip_path: Path,
@@ -209,7 +216,8 @@ class AnalysisPipeline:
     ) -> _AnalysisExecution:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
-        inferred = self.provider.infer(clip_path, job, reporter)
+        with self._watching:
+            inferred = self.provider.infer(clip_path, job, reporter)
         source_last_frame = inferred.frame_count - 1
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
@@ -251,7 +259,9 @@ class AnalysisPipeline:
             frame_height=inferred.frame_height,
         )
         reporter(0.85, "ball_3d")
-        flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
+        with self._lifting:
+            numbers = self._read_numbers(clip_path, inferred)
+            flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
         if flight is not None:
             self._add_flight(
                 events,
@@ -292,6 +302,7 @@ class AnalysisPipeline:
             "canonical_frame_count": destination_frames,
             "provider_work_boundary": "base-analysis-without-identity",
         }
+        extensions["jersey_numbers"] = [asdict(item) for item in numbers]
         if flight is not None:
             extensions["ball_trajectory_3d"] = {
                 **flight.metadata,
@@ -992,6 +1003,21 @@ class AnalysisPipeline:
             "court_pos": {"x": court_pos[0], "y": court_pos[1]},
             "confidence": 0.65,
         }
+
+    def _read_numbers(self, clip_path: Path, inferred: InferenceResult) -> tuple[JerseyNumber, ...]:
+        """Names are a bonus: whatever goes wrong here must not cost the analysis."""
+        if self.numbers is None:
+            return ()
+        try:
+            return self.numbers.find(
+                clip_path,
+                inferred.poses,
+                width=inferred.frame_width,
+                height=inferred.frame_height,
+            )
+        except Exception:
+            LOGGER.exception("shirt numbers could not be read")
+            return ()
 
     def _lift_ball(
         self, clip_path: Path, inferred: InferenceResult, hits: list[Hit]

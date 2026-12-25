@@ -55,6 +55,15 @@ the moment, so they decide between neighbouring frames and short breaks, and bro
 joined after the clip. The court comes from the model as well; a measured court is only used when
 the model finds none in most frames of a known fixed camera.
 
+`VOLLYAI_NUMBER_READER_WEIGHTS` points to the public PARSeq weights (`parseq-bb5792a6.pt`, Apache-2.0,
+from the releases of baudm/parseq). With them the engine reads shirt numbers and reports the certain
+ones in `extensions.jersey_numbers`; the central server turns them into names from the roster. Without
+the file players simply keep no automatic name.
+
+The `worker` command runs two processes: one analyses rallies, the other finds rallies, describes
+players and draws previews, so that a live match is followed while a rally is analysed.
+`VOLLYAI_ROLE=analysis` or `helpers` starts only one of them.
+
 `VOLLYAI_MONO_ENABLED=true` lifts the 2D ball to 3D with the host-provided Mono model. The court of
 every frame gives the position, turn and zoom of the camera, also while it moves. Contacts then
 carry `detection.ball_3d` (place, height, speed) and the result carries `ball_trajectory_3d`.

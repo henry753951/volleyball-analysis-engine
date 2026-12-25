@@ -32,7 +32,7 @@ def test_court60_world_points_preserve_base_anchors_and_dense_edge_order() -> No
 
 
 def test_worker_pipeline_has_no_standalone_court_or_pose_provider() -> None:
-    settings = Settings()
+    settings = Settings(mono_enabled=False)
 
     pipeline = build_pipeline(settings)
 

@@ -124,19 +124,43 @@ def test_unreadable_clip_fails_instead_of_returning_no_frames(tmp_path: Path) ->
 
 
 def test_unified_model_is_selected_by_configuration() -> None:
-    pipeline = build_pipeline(Settings())
+    pipeline = build_pipeline(Settings(mono_enabled=False))
 
     assert isinstance(pipeline.provider, UnifiedObservationProvider)
     assert pipeline.provider.local_tracker == "model"
     assert pipeline.mono is None
     assert pipeline.analysis_version.startswith("volleyball-unified-v1")
-    previous = build_pipeline(Settings(analysis_model="multitask"))
+    previous = build_pipeline(Settings(analysis_model="multitask", mono_enabled=False))
     assert previous.analysis_version.startswith("volleyball-multitask-v2")
 
 
 def test_missing_ball_model_stops_the_worker_before_it_registers(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="missing Mono asset"):
-        build_pipeline(Settings(mono_enabled=True, mono_root=tmp_path))
+        build_pipeline(Settings(mono_root=tmp_path))
+
+
+class _Lift:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.released = 0
+
+    def lift(self, *_: object) -> str:
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("out of memory")
+        return "flight"
+
+    def release_memory(self) -> None:
+        self.released += 1
+
+
+@pytest.mark.parametrize(("failures", "flight"), [(0, "flight"), (1, "flight"), (2, None)])
+def test_the_ball_is_lifted_again_after_a_failure(failures: int, flight: str | None) -> None:
+    pipeline = build_pipeline(Settings(mono_enabled=False))
+    pipeline.mono = _Lift(failures)  # type: ignore[assignment]
+
+    assert pipeline._lift_ball(Path("clip.mp4"), None, []) == flight  # type: ignore[arg-type]  # noqa: SLF001
+    assert pipeline.mono.released == failures  # type: ignore[union-attr]
 
 
 def test_clip_state_is_not_shared_between_clips() -> None:

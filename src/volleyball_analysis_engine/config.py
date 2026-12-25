@@ -57,8 +57,9 @@ class Settings(BaseSettings):
     rally_scan_enabled: bool = False
     # Host-provided perception code and weights; never packaged with this repository.
     rally_scan_root: Path = Path(".models/rally_scan")
-    # Host-provided 3D ball model; never packaged with this repository.
-    mono_enabled: bool = False
+    # Host-provided 3D ball model; never packaged with this repository. Every rally needs it, so
+    # the worker does not start without it. Switch it off only on a computer without the model.
+    mono_enabled: bool = True
     mono_root: Path = Path(".models/mono")
     # Public weights of the number reader. Missing file: players keep no automatic name.
     number_reader_weights: Path = Path(".models/number_reader/parseq.pt")

@@ -62,6 +62,7 @@ MIN_COURT_SIDE_SHARE = 0.65
 
 
 LOGGER = logging.getLogger(__name__)
+LIFT_ATTEMPTS = 2
 SERVER_MARGIN = 0.02
 """Share of the court length a player must stand behind the end line to be the server."""
 SERVER_DISTANCE_M = 3.0
@@ -1040,14 +1041,20 @@ class AnalysisPipeline:
     def _lift_ball(
         self, clip_path: Path, inferred: InferenceResult, hits: list[Hit]
     ) -> BallFlight | None:
-        """Add the third dimension; a clip without it is still a complete analysis."""
+        """Add the third dimension, a fixed step of every analysis.
+
+        It mostly fails when the graphics card is short of memory for a moment, so it is tried once
+        more. After that the rally is kept without it instead of being lost.
+        """
         if self.mono is None:
             return None
-        try:
-            return self.mono.lift(clip_path, inferred, hits)
-        except Exception:
-            LOGGER.exception("ball lifting failed; the analysis continues with the 2D ball")
-            return None
+        for attempt in range(LIFT_ATTEMPTS):
+            try:
+                return self.mono.lift(clip_path, inferred, hits)
+            except Exception:
+                LOGGER.exception("ball lifting failed (attempt %d of %d)", attempt + 1, LIFT_ATTEMPTS)
+                self.mono.release_memory()
+        return None
 
     def _complete_opening(
         self,

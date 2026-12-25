@@ -64,7 +64,7 @@ The `worker` command runs two processes: one analyses rallies, the other finds r
 players and draws previews, so that a live match is followed while a rally is analysed.
 `VOLLYAI_ROLE=analysis` or `helpers` starts only one of them.
 
-`VOLLYAI_MONO_ENABLED=true` lifts the 2D ball to 3D with the host-provided Mono model. The court of
+Every analysis lifts the 2D ball to 3D with the host-provided Mono model. The court of
 every frame gives the position, turn and zoom of the camera, also while it moves. Contacts then
 carry `detection.ball_3d` (place, height, speed) and the result carries `ball_trajectory_3d`.
 Mono sees the ball of a new camera too far away by a constant factor, which gravity and the places

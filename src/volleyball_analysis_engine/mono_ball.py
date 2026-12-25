@@ -278,6 +278,14 @@ class MonoBall:
             "drag": module("flight_decoder").K_DRAG,
         }
 
+    def release_memory(self) -> None:
+        """Hand back what a failed clip left on the graphics card."""
+        if not self.device.startswith("cuda"):
+            return
+        import torch  # noqa: PLC0415
+
+        torch.cuda.empty_cache()
+
     def lift(
         self, clip_path: Path, inferred: InferenceResult, hits: Sequence[Hit]
     ) -> BallFlight | None:

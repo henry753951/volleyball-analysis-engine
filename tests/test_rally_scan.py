@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from volleyball_monitoring_ai import RallyScanJobRequest
 
+from volleyball_analysis_engine import rally_scan
 from volleyball_analysis_engine.rally_scan import (
     FEATURE_COUNT,
     RATE_HZ,
@@ -179,3 +180,34 @@ def test_unreadable_media_fails_the_job(tmp_path: Path) -> None:
     broken.write_bytes(b"not a video")
     with pytest.raises(ValueError, match="cannot open"):
         list(sample_frames([SourceSegment(broken, 0, 1_000_000)]))
+
+
+def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second scan of the same content needs neither its file nor the model."""
+    scanner = rally_scan.RallyScanner(tmp_path, device="cpu")
+    classifier = _classifier(tmp_path / "c.npz")
+
+    def load(_: Path) -> RallyClassifier:
+        return classifier
+
+    monkeypatch.setattr(rally_scan, "RallyClassifier", load)
+    seen: list[int] = []
+
+    def sample(segments: list[SourceSegment]) -> list[int]:
+        return [segments[0].start_us]
+
+    def observe(_: object, frames: list[int]) -> list[Observation]:
+        seen.extend(frames)
+        return [_observation(item / 1e6) for item in frames]
+
+    monkeypatch.setattr(rally_scan, "sample_frames", sample)
+    monkeypatch.setattr(rally_scan.RallyScanner, "observe", observe)
+    scanner.scan([SourceSegment(tmp_path / "a", 0, 10_000_000, "a")])
+    assert scanner.has_seen("a", 0)
+    scanner.scan(
+        [
+            SourceSegment(None, 0, 10_000_000, "a"),
+            SourceSegment(tmp_path / "b", 10_000_000, 20_000_000, "b"),
+        ]
+    )
+    assert seen == [0, 10_000_000]

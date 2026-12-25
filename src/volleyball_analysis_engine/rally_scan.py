@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ CONTEXT_WINDOWS = ((-3, -1), (-1, 0), (0, 1), (1, 3), (3, 6), (-6, -3), (-2, 2))
 SWITCH_COST = 6.0
 MINIMUM_RALLY_SECONDS = 3.0
 FEATURE_COUNT = 31
+REMEMBERED_SEGMENTS = 600
 
 FloatArray = NDArray[np.float32]
 Progress = Callable[[float, str], None]
@@ -43,9 +45,11 @@ Progress = Callable[[float, str], None]
 class SourceSegment:
     """One playable media file and the capture range it covers."""
 
-    path: Path
+    path: Path | None
     start_us: int
     end_us: int
+    key: str | None = None
+    """Names the content. Its frames are looked at once; ``path`` may be missing after that."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +264,9 @@ def sample_frames(segments: Iterable[SourceSegment]) -> Iterator[FrameTriplet]:
     next_us = -1
     step_us = 1_000_000 // RATE_HZ
     for segment in segments:
+        if segment.path is None:
+            message = "rally scan media was not downloaded"
+            raise ValueError(message)
         capture = cv2.VideoCapture(str(segment.path))
         if not capture.isOpened():
             message = f"cannot open rally scan media {segment.path.name}"
@@ -318,6 +325,7 @@ class RallyScanner:
         self.batch_size = batch_size
         self.perception = perception or UnifiedPerception(root, device=device)
         self._classifier: RallyClassifier | None = None
+        self._seen: OrderedDict[tuple[str, int], list[Observation]] = OrderedDict()
 
     @property
     def classifier(self) -> RallyClassifier:
@@ -380,27 +388,42 @@ class RallyScanner:
             for index, item in enumerate(frames)
         ]
 
+    def has_seen(self, key: str, start_us: int) -> bool:
+        """Tell whether this media can be scanned again without its file."""
+        return (key, start_us) in self._seen
+
+    def _observations(self, segment: SourceSegment) -> list[Observation]:
+        """Look at a media file once. A match that is followed live asks for it several times."""
+        key = None if segment.key is None else (segment.key, segment.start_us)
+        if key is not None and key in self._seen:
+            self._seen.move_to_end(key)
+            return self._seen[key]
+        observations: list[Observation] = []
+        batch: list[FrameTriplet] = []
+        for frame in sample_frames([segment]):
+            batch.append(frame)
+            if len(batch) == self.batch_size:
+                observations.extend(self.observe(batch))
+                batch.clear()
+        if batch:
+            observations.extend(self.observe(batch))
+        if key is not None:
+            self._seen[key] = observations
+            while len(self._seen) > REMEMBERED_SEGMENTS:
+                self._seen.popitem(last=False)
+        return observations
+
     def scan(
         self, segments: Sequence[SourceSegment], report: Progress | None = None
     ) -> list[RallyCandidate]:
         """Scan continuous coverage and return every rally found in it."""
         start_us, end_us = segments[0].start_us, segments[-1].end_us
         observations: list[Observation] = []
-        batch: list[FrameTriplet] = []
-
-        def flush() -> None:
-            observations.extend(self.observe(batch))
-            batch.clear()
-            if report is not None and len(observations) % (self.batch_size * 10) == 0:
-                done = (observations[-1].time_us - start_us) / (end_us - start_us)
+        for segment in segments:
+            observations.extend(self._observations(segment))
+            if report is not None:
+                done = (segment.end_us - start_us) / (end_us - start_us)
                 report(min(0.95, 0.05 + 0.9 * done), "scanning_rallies")
-
-        for frame in sample_frames(segments):
-            batch.append(frame)
-            if len(batch) == self.batch_size:
-                flush()
-        if batch:
-            flush()
         return find_rallies(observations, self.classifier, start_us=start_us, end_us=end_us)
 
 

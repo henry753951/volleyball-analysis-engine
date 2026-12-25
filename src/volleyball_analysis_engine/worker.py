@@ -563,7 +563,6 @@ async def run_provider_work_worker(settings: Settings) -> None:
             settings.rally_scan_root,
             device=settings.device,
             batch_size=settings.rally_scan_batch_size,
-            perception=getattr(pipeline.provider, "perception", None),
         )
         if settings.rally_scan_enabled
         else None
@@ -612,8 +611,9 @@ async def run_provider_work_worker(settings: Settings) -> None:
                 timeout=15
             )
 
-        async with gpu_work_lock:
-            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        # A match that is followed live cannot wait for a whole rally analysis. The scan is small
+        # and has its own copy of the model, so both run side by side.
+        rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
         await context.complete(
             result_schema_version="1.0.0",
             artifacts=[build_rally_scan_artifact(request, rallies)],

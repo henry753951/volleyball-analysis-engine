@@ -186,7 +186,11 @@ def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     """A second scan of the same content needs neither its file nor the model."""
     scanner = rally_scan.RallyScanner(tmp_path, device="cpu")
     classifier = _classifier(tmp_path / "c.npz")
-    monkeypatch.setattr(rally_scan, "RallyClassifier", lambda _: classifier)
+
+    def load(_: Path) -> RallyClassifier:
+        return classifier
+
+    monkeypatch.setattr(rally_scan, "RallyClassifier", load)
     seen: list[int] = []
 
     def sample(segments: list[SourceSegment]) -> list[int]:

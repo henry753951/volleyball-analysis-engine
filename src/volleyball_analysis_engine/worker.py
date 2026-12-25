@@ -584,6 +584,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
         init_bytes: dict[str, bytes] = {}
         sources: list[SourceSegment] = []
         for segment in request.segments:
+            start_us, end_us = int(segment.capture_start_us), int(segment.capture_end_us)
+            key = context.input_artifact(segment.media_artifact_id).sha256
+            if rally_scanner.has_seen(key, start_us):
+                sources.append(SourceSegment(None, start_us, end_us, key))
+                continue
             media = await context.download_artifact(
                 segment.media_artifact_id, filename=f"media-{segment.ordinal:04d}.bin"
             )
@@ -599,9 +604,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
             playable = media.with_name(f"scan-{segment.ordinal:04d}.mp4")
             await asyncio.to_thread(playable.write_bytes, initial + media.read_bytes())
             media.unlink()
-            sources.append(
-                SourceSegment(playable, int(segment.capture_start_us), int(segment.capture_end_us))
-            )
+            sources.append(SourceSegment(playable, start_us, end_us, key))
         loop = asyncio.get_running_loop()
 
         def report(progress: float, stage: str) -> None:

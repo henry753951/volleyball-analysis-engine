@@ -89,7 +89,18 @@ once instead: `scripts/add_fixed_court.py` stores its background features and co
 frame takes over the measured court; every other clip keeps the court of the model. Moving a
 camera requires a new entry. Entries hold no picture.
 
+## Join another computer
+
+A site administrator creates a token under AI Workers and pastes the command shown there on a Linux
+computer with an NVIDIA card, Docker and the NVIDIA Container Toolkit. `scripts/join.sh` downloads
+this repository, copies the private models over SSH from a computer that has them, builds and
+starts the worker. Work is then shared between all workers. Run it again to update.
+
 ## Rally scan
+
+A scan remembers what it saw of each media piece, so a capture that is followed live is looked at
+once although ranges overlap.
+
 
 `RALLY_SCAN` finds rally boundaries in continuous footage before any rally has been marked. It
 samples five frames per second, describes player motion, individual actions and the ball, and

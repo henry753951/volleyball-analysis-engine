@@ -24,8 +24,11 @@ CUTS = ((-0.02, 0.62), (0.12, 0.8))
 """Parts of the torso height that may hold the number."""
 SIDE_MARGIN = 0.12
 MINIMUM_CHANCE = 0.6
+TEN = 10
 SURE = 5.0
 """Sum of chances from which every number was right on hand-checked players of a U17 match."""
+HALF_HIDDEN = 0.2
+"""Share of the looks from which a two-digit number explains its own single digits."""
 CLEARLY = 2.0
 """How much stronger the best number must be than the next one."""
 
@@ -48,11 +51,27 @@ class _Torso:
     height: float
 
 
+def _with_hidden_digits(numbers: Counter[int]) -> Counter[int]:
+    """Count 5 for 55 when both were read: an arm hides a digit, but nothing adds one."""
+    result = Counter(numbers)
+    for single in [number for number in numbers if number < TEN]:
+        longer = [
+            number
+            for number in numbers
+            if number >= TEN
+            and str(single) in str(number)
+            and numbers[number] >= HALF_HIDDEN * numbers[single]
+        ]
+        if longer:
+            result[max(longer, key=lambda number: numbers[number])] += result.pop(single)  # pyright: ignore[reportArgumentType]
+    return result
+
+
 def decide(votes: Mapping[int, Counter[int]]) -> tuple[JerseyNumber, ...]:
     """Keep only numbers that are certain; a wrong name is worse than none."""
     sure: list[JerseyNumber] = []
     for track_id, numbers in sorted(votes.items()):
-        ranked = numbers.most_common(2)
+        ranked = _with_hidden_digits(numbers).most_common(2)
         if not ranked or ranked[0][1] < SURE:
             continue
         if len(ranked) > 1 and ranked[0][1] < CLEARLY * ranked[1][1]:

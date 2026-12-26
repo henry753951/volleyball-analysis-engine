@@ -275,14 +275,18 @@ class VolleyballMultitaskObservationProvider:
         clip_path: Path,
         job: AIJobRequest,
         report: ProgressReporter,
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
-        """Infer all model-owned evidence once for every canonical source frame."""
+        """Infer all model-owned evidence once for every canonical source frame.
+
+        ``court`` was locked by a person and stands above whatever the model sees.
+        """
         load_started = perf_counter()
         self.prepare(report)
         load_seconds = perf_counter() - load_started
         expected_frames = int(job.clip.video.total_frames)
         fps = float(job.clip.video.fps.num) / float(job.clip.video.fps.den)
-        fixed_court = self.court_library.match_clip(clip_path)
+        fixed_court = court or self.court_library.match_clip(clip_path)
         tracker: Any = None
         ball_tracker = BallTrajectoryTracker()
         players: dict[int, tuple[PlayerObservation, ...]] = {}
@@ -313,9 +317,9 @@ class VolleyballMultitaskObservationProvider:
             players[frame_index] = frame_players
             poses[frame_index] = frame_poses
             actions.update({(item.frame_index, item.track_id): item for item in frame_actions})
-            court = self._court(raw, frame_index)
-            if court is not None:
-                courts[frame_index] = court
+            seen = self._court(raw, frame_index)
+            if seen is not None:
+                courts[frame_index] = seen
             ball = self._ball(raw, frame_index, width, height, ball_tracker)
             if ball is not None:
                 balls[frame_index] = ball
@@ -334,8 +338,10 @@ class VolleyballMultitaskObservationProvider:
                 f"decoded frame count mismatch: job={expected_frames}, decoded={frame_count}"
             )
         players, poses, actions = self._finish_people(tracker, players, poses, actions, fps)
-        if fixed_court is not None and len(courts) < MINIMUM_COURT_SHARE * frame_count:
-            # The model cannot read this view, but the camera is known and has not moved.
+        if fixed_court is not None and (
+            court is not None or len(courts) < MINIMUM_COURT_SHARE * frame_count
+        ):
+            # Locked by hand, or the model cannot read this view of a known, still camera.
             courts = {
                 index: fixed_court_frame(fixed_court, index, width=width, height=height)
                 for index in range(frame_count)

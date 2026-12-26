@@ -29,6 +29,7 @@ from .artifacts import write_inference_artifacts
 from .association import HitAssociation, associate_hit
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
+from .fixed_court import CourtMatch
 from .geometry import estimate_homography, project_normalized_frame_point
 from .ground_position import grounded_players, settle_court_positions
 from .hit_type import (
@@ -197,6 +198,7 @@ class AnalysisPipeline:
         clip_path: Path,
         report: ProgressReporter | None = None,
         artifact_dir: Path | None = None,
+        court: CourtMatch | None = None,
     ) -> AnalysisProviderWorkResult:
         """Run base analysis and emit independently reusable every-frame evidence."""
         execution = self._analyze(
@@ -205,6 +207,7 @@ class AnalysisPipeline:
             report=report,
             artifact_dir=artifact_dir,
             include_evidence=True,
+            court=court,
         )
         if execution.evidence is None:
             message = "provider analysis did not create required evidence"
@@ -219,11 +222,16 @@ class AnalysisPipeline:
         report: ProgressReporter | None,
         artifact_dir: Path | None,
         include_evidence: bool,
+        court: CourtMatch | None = None,
     ) -> _AnalysisExecution:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
         with self._watching:
-            inferred = self.provider.infer(clip_path, job, reporter)
+            inferred = (
+                self.provider.infer(clip_path, job, reporter)
+                if court is None
+                else self.provider.infer(clip_path, job, reporter, court=court)
+            )
         source_last_frame = inferred.frame_count - 1
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
@@ -1052,7 +1060,9 @@ class AnalysisPipeline:
             try:
                 return self.mono.lift(clip_path, inferred, hits)
             except Exception:
-                LOGGER.exception("ball lifting failed (attempt %d of %d)", attempt + 1, LIFT_ATTEMPTS)
+                LOGGER.exception(
+                    "ball lifting failed (attempt %d of %d)", attempt + 1, LIFT_ATTEMPTS
+                )
                 self.mono.release_memory()
         return None
 

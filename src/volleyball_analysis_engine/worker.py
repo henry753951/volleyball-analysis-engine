@@ -25,7 +25,9 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.provider_work import ProviderWorkKind
 
 from .config import Settings
-from .fixed_court import FixedCourtLibrary
+from .court_finder import RECIPE as COURT_FIND_RECIPE
+from .court_finder import CourtFinder, build_court_artifact
+from .fixed_court import FixedCourtLibrary, marked_court
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
 from .jersey_numbers import JerseyNumberFinder
 from .mono_ball import MonoBall
@@ -188,7 +190,7 @@ def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
                 "result_schema_versions": ["1.0.0"],
                 "accepted_input_artifact_kinds": ["DVR_INIT_SEGMENT", "DVR_MEDIA_SEGMENT"],
                 "produced_artifact_kinds": ["RALLY_SCAN_RESULT"],
-                "model_recipe_namespaces": [RALLY_SCAN_RECIPE],
+                "model_recipe_namespaces": [RALLY_SCAN_RECIPE, COURT_FIND_RECIPE],
                 "hardware": {"accelerator": "CUDA"},
                 "max_concurrency": 1,
             }
@@ -314,7 +316,9 @@ async def run_provider_work_worker(settings: Settings) -> None:
         if pipeline is None:
             message = "analysis handler was invoked in the helper process"
             raise RuntimeError(message)
-        request = ProviderAnalysisJobRequest.model_validate(context.work.request)
+        payload = dict(context.work.request)
+        court = marked_court(payload.pop("court", None))
+        request = ProviderAnalysisJobRequest.model_validate(payload)
         if request.provider_job_id != context.work.provider_job_id:
             message = "provider analysis request/job ID mismatch"
             raise ValueError(message)
@@ -347,6 +351,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
             clip_path,
             report,
             context.workspace / "artifacts" if settings.write_debug_artifacts else None,
+            court,
         )
         await context.complete(
             result_schema_version="1.0.0",
@@ -581,6 +586,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
         else None
     )
 
+    court_finder = CourtFinder(
+        None if rally_scanner is None else rally_scanner.perception,
+        FixedCourtLibrary.load(settings.fixed_court_root),
+    )
+
     async def handle_rally_scan(context: ProviderWorkContext) -> None:
         if rally_scanner is None:
             message = "rally scan handler was invoked while the capability is disabled"
@@ -589,7 +599,8 @@ async def run_provider_work_worker(settings: Settings) -> None:
         if request.provider_job_id != context.work.provider_job_id:
             message = "provider rally scan request/job ID mismatch"
             raise ValueError(message)
-        if request.recipe_namespace != RALLY_SCAN_RECIPE:
+        finding = request.recipe_namespace == COURT_FIND_RECIPE
+        if not finding and request.recipe_namespace != RALLY_SCAN_RECIPE:
             message = f"unsupported rally scan recipe {request.recipe_namespace}"
             raise ValueError(message)
         await context.report_progress(0.01, "downloading_rally_scan_media")
@@ -598,7 +609,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
         for segment in request.segments:
             start_us, end_us = int(segment.capture_start_us), int(segment.capture_end_us)
             key = context.input_artifact(segment.media_artifact_id).sha256
-            if rally_scanner.has_seen(key, start_us):
+            if not finding and rally_scanner.has_seen(key, start_us):
                 sources.append(SourceSegment(None, start_us, end_us, key))
                 continue
             media = await context.download_artifact(
@@ -623,6 +634,14 @@ async def run_provider_work_worker(settings: Settings) -> None:
             asyncio.run_coroutine_threadsafe(context.report_progress(progress, stage), loop).result(
                 timeout=15
             )
+
+        if finding:
+            found = await asyncio.to_thread(court_finder.find, sources, int(request.core_start_us))
+            await context.complete(
+                result_schema_version="1.0.0",
+                artifacts=[build_court_artifact(request, found)],
+            )
+            return
 
         # A match that is followed live cannot wait for a whole rally analysis. The scan is small
         # and has its own copy of the model, so both run side by side.

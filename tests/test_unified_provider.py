@@ -147,7 +147,8 @@ class _Lift:
     def lift(self, *_: object) -> str:
         if self.failures:
             self.failures -= 1
-            raise RuntimeError("out of memory")
+            message = "out of memory"
+            raise RuntimeError(message)
         return "flight"
 
     def release_memory(self) -> None:

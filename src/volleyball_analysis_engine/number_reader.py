@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -99,7 +99,8 @@ class _Reader(nn.Module):
         # The first token stands for "no text yet" and has no place of its own.
         content[:, 1:] += self.pos_queries[:, : length - 1]
         query = self.pos_queries[:, length - 1 : length].expand(len(tokens), -1, -1)
-        x = self.decoder["layers"][0](query, content, memory)  # pyright: ignore[reportIndexIssue]
+        layers = cast("nn.ModuleList", self.decoder["layers"])
+        x = cast("Tensor", layers[0](query, content, memory))
         return self.head(self.decoder["norm"](x)).squeeze(1).float().softmax(-1)
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:

@@ -1076,7 +1076,7 @@ class AnalysisPipeline:
         source_frame: Callable[[int], int],
         clip_frame: Callable[[int], int],
     ) -> None:
-        """Put a serve that was not seen in the picture in front, and never call another touch so."""
+        """Put a serve that nobody saw in the picture in front, and call no other touch so."""
         if not events or not events[0]["actors"]:
             return
         first = events[0]
@@ -1094,7 +1094,12 @@ class AnalysisPipeline:
                 if len(events) > 1 and events[1]["actors"]
                 else None
             )
-            if behind and answer is not None and (answer["x"] < 0.5) != (court["x"] < 0.5):  # noqa: PLR2004
+            if (
+                behind
+                and court is not None
+                and answer is not None
+                and (answer["x"] < 0.5) != (court["x"] < 0.5)  # noqa: PLR2004
+            ):
                 action["label"] = "serving"
             return
         missed = ball_from_other_end(
@@ -1107,7 +1112,7 @@ class AnalysisPipeline:
         if action["label"] in {"serving", "setting"}:
             action["label"] = "digging"
         if missed.frame is None:
-            detection = first["extensions"].get("detection") or {}
+            detection = cast("dict[str, Any]", first["extensions"].get("detection") or {})
             first["extensions"]["detection"] = {**detection, "serve": "not_seen"}
             return
         events.insert(

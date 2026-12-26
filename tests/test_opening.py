@@ -7,7 +7,7 @@ FPS = 30.0
 
 def _served(first: int, serve: int, touch: int) -> dict[int, tuple[float, float, float]]:
     """Toss at the left end line, then a serve that is received at 13 metres."""
-    path = {}
+    path: dict[int, tuple[float, float, float]] = {}
     for frame in range(first, touch + 1):
         along = -0.5 if frame <= serve else -0.5 + 13.5 * (frame - serve) / (touch - serve)
         path[frame] = (along, 4.5, 3.0)

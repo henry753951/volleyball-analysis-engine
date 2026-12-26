@@ -140,7 +140,8 @@ def _frames(
     ]
     if not whole:
         last = kept[max(kept)]
-        return [(last, (small(last),) * 3)]
+        still = small(last)
+        return [(last, (still, still, still))]
     return [
         (
             kept[index],

@@ -368,11 +368,8 @@ def _decode_selected(
             box = _padded_box(sample.frame_bbox, padding, width, height)
             if box is None:
                 continue
-            crop = cast(
-                "NDArray[np.uint8]",
-                np.ascontiguousarray(
-                    cast("NDArray[np.uint8]", frame)[box[1] : box[3], box[0] : box[2]]
-                ),
+            crop = np.ascontiguousarray(
+                cast("NDArray[np.uint8]", frame)[box[1] : box[3], box[0] : box[2]]
             )
             prompt = _crop_prompt(sample, box, width, height)
             quality, torso = _score_crop(crop, prompt)

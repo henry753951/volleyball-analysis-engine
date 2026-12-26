@@ -84,11 +84,17 @@ def test_the_moment_on_screen_is_looked_at(tmp_path: Path) -> None:
     assert finder.find([SourceSegment(path, 0, 3_000_000)], 2_999_000).source == "model"
 
 
+def answer(request: RallyScanJobRequest, found: FoundCourt) -> Any:  # noqa: ANN401
+    data = build_court_artifact(request, found).data
+    assert isinstance(data, bytes)
+    return json.loads(data)
+
+
 def test_the_answer_is_what_a_match_stores() -> None:
     request = cast(
         "RallyScanJobRequest", SimpleNamespace(provider_job_id="job", recipe_namespace=RECIPE)
     )
-    body = json.loads(build_court_artifact(request, FoundCourt(COURT * 2, 0.8, "model")).data)
+    body = answer(request, FoundCourt(COURT * 2, 0.8, "model"))
     np.testing.assert_allclose(body["court_to_image"], COURT.ravel())
-    empty = json.loads(build_court_artifact(request, FoundCourt(None, 0.0, "none")).data)
+    empty = answer(request, FoundCourt(None, 0.0, "none"))
     assert empty["court_to_image"] is None

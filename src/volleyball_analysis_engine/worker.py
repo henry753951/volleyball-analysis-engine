@@ -6,8 +6,12 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sys
+import time
+from pathlib import Path
 from typing import cast
+from uuid import UUID
 
 from volleyball_monitoring_ai import (
     AIJobRequest,
@@ -90,6 +94,36 @@ def match_bank_descriptor_artifacts(
 
 
 LOGGER = logging.getLogger(__name__)
+FORGOTTEN_SECONDS = 86_400
+
+
+def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
+    """Remove the files of a job when it ends; the results are stored and a retry loads anew."""
+
+    async def run(context: ProviderWorkContext) -> None:
+        try:
+            work = handler(context)
+            if work is not None:
+                await work
+        finally:
+            await asyncio.to_thread(shutil.rmtree, context.workspace, ignore_errors=True)
+
+    return run
+
+
+def remove_forgotten(workspace: Path, now: float) -> int:
+    """Remove what jobs left behind that ended with the whole process."""
+    removed = 0
+    for path in workspace.iterdir() if workspace.is_dir() else ():
+        try:
+            UUID(path.name)
+            old = path.is_dir() and now - path.stat().st_mtime > FORGOTTEN_SECONDS
+        except (ValueError, OSError):
+            continue
+        if old:
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
@@ -661,6 +695,9 @@ async def run_provider_work_worker(settings: Settings) -> None:
     if settings.identity_preview_enabled:
         handlers["IDENTITY_PREVIEW_GENERATION"] = handle_identity_preview
     offered = {item.work_kind for item in config_options["capabilities"].work_capabilities}  # type: ignore[union-attr]
+    if not settings.write_debug_artifacts:
+        handlers = {kind: tidied(work) for kind, work in handlers.items()}
+        await asyncio.to_thread(remove_forgotten, settings.workspace, time.time())
     await client.run_forever({kind: work for kind, work in handlers.items() if kind in offered})
 
 

@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     provider_build_id: str = "volleyball-analysis-engine/2.6.0+unified-mono-v12"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
+    # "all" starts one process for the rally analysis and one for everything beside it, because
+    # they would otherwise wait for each other's Python code and leave the GPU idle.
+    role: Literal["all", "analysis", "helpers"] = "all"
+    # The next rally is watched while the ball of the one before is lifted into 3D.
+    analysis_concurrency: int = Field(default=2, ge=1, le=4)
     device: str = "cuda:0"
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)
@@ -52,9 +57,14 @@ class Settings(BaseSettings):
     rally_scan_enabled: bool = False
     # Host-provided perception code and weights; never packaged with this repository.
     rally_scan_root: Path = Path(".models/rally_scan")
-    # Host-provided 3D ball model; never packaged with this repository.
-    mono_enabled: bool = False
+    # Host-provided 3D ball model; never packaged with this repository. Every rally needs it, so
+    # the worker does not start without it. Switch it off only on a computer without the model.
+    mono_enabled: bool = True
     mono_root: Path = Path(".models/mono")
+    # Public weights of the number reader. Missing file: players keep no automatic name.
+    number_reader_weights: Path = Path(".models/number_reader/parseq.pt")
+    # The part-based appearance model takes half of the player step and is used for nothing yet.
+    reid_kpr_enabled: bool = False
     # Measured courts of known fixed cameras, one .npz per camera. Missing directory: feature off.
     fixed_court_root: Path = Path(".models/rally_scan/courts")
     rally_scan_batch_size: int = Field(default=8, ge=1, le=64)

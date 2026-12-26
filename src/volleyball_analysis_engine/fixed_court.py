@@ -58,6 +58,31 @@ class CourtMatch:
     inliers: int
 
 
+MARKED = "marked"
+MATRIX_SIZE = 9
+
+
+def marked_court(value: object) -> CourtMatch | None:
+    """Read the court that a person locked for a match; ``None`` leaves it to the model.
+
+    The mapping is the one of the library: court metres, ends left and right in the picture and
+    the far sideline first, to coordinates normalized by width and height.
+    """
+    if value is None:
+        return None
+    numbers = cast("dict[str, Any]", value).get("court_to_image") if isinstance(value, dict) else ()
+    matrix = np.asarray(numbers, np.float64).reshape(-1)
+    if matrix.size != MATRIX_SIZE or not np.isfinite(matrix).all():
+        message = "a marked court needs nine numbers"
+        raise ValueError(message)
+    matrix = matrix.reshape(3, 3)
+    corners = np.asarray([[0, 0], [18, 0], [18, 9], [0, 9]], np.float64)
+    if np.isnan(project(matrix, corners)).any():
+        message = "the marked court lies behind the camera"
+        raise ValueError(message)
+    return CourtMatch(MARKED, matrix, 0)
+
+
 def project(matrix: NDArray[np.float64], points: NDArray[np.float64]) -> NDArray[np.float64]:
     """Map planar points; points behind the camera become NaN."""
     mapped = np.column_stack([points, np.ones(len(points))]) @ matrix.T

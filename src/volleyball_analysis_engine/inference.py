@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment  # pyright: ignore[reportUnknownVariableType]
 from volleyball_monitoring_ai import AIJobRequest
 
+from .fixed_court import CourtMatch
 from .records import (
     ActionObservation,
     BallObservation,
@@ -81,8 +82,9 @@ class ObservationProvider(Protocol):
         clip_path: Path,
         job: AIJobRequest,
         report: ProgressReporter,
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
-        """Infer observations from the actual clip bytes."""
+        """Infer observations from the actual clip bytes; a locked court stands above the model."""
         ...
 
 

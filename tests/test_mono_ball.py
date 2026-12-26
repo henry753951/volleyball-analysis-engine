@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
+from volleyball_analysis_engine import mono_ball
 from volleyball_analysis_engine.mono_ball import (
     EMBEDDING,
     BallFlight,
+    CameraEvidence,
     Hit,
+    MonoBall,
     combine_scale,
     contact_ratios,
     fill_frames,
@@ -91,3 +95,16 @@ def test_a_camera_is_recognized_from_either_side_of_the_court(tmp_path: Path) ->
         assert found.scale == pytest.approx(0.91)
     assert find_profile(profiles, np.asarray([25.0, 9.5, 6.0])) is None
     assert load_camera_profiles(tmp_path / "none") == ()
+
+
+def test_a_standing_camera_is_known_after_a_few_clips() -> None:
+    """A live match has no stored profile; its own rallies make one."""
+    mono: Any = MonoBall(Path("unused"), device="cpu")
+    for index in range(mono_ball.CLIPS_TO_KNOW_A_CAMERA):
+        assert mono._profiles == ()  # noqa: SLF001
+        center = np.asarray([4.5 + index * 0.01, -9.0, 5.0])
+        mono._learn(CameraEvidence(center, np.ones(mono_ball.EMBEDDING) * 2, 2, [1.0], []))  # noqa: SLF001
+    (profile,) = mono._profiles  # noqa: SLF001
+    assert np.allclose(profile.shift, -1)
+    assert mono_ball.find_profile(mono._profiles, np.asarray([4.5, -9.0, 5.0])) is profile  # noqa: SLF001
+    assert mono._unknown == []  # noqa: SLF001

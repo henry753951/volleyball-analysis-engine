@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from volleyball_monitoring_ai import AIJobRequest, validate_analysis_data_bytes
 
+from volleyball_analysis_engine.fixed_court import CourtMatch
 from volleyball_analysis_engine.inference import InferenceResult
 from volleyball_analysis_engine.pipeline import AnalysisPipeline, resolve_track_court_sides
 from volleyball_analysis_engine.records import (
@@ -31,9 +32,10 @@ class FakeProvider:
         clip_path: Path,
         job: AIJobRequest,
         report: Callable[[float, str], None],
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
         """Return deterministic observations without reading a fixture file."""
-        del clip_path, job, report
+        del clip_path, job, report, court
         court_points = tuple(
             CourtKeypoint(index, (x, y), 0.99, (wx, wy))
             for index, (x, y, wx, wy) in enumerate(
@@ -92,9 +94,10 @@ class NoPlayersProvider(FakeProvider):
         clip_path: Path,
         job: AIJobRequest,
         report: Callable[[float, str], None],
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
         """Remove players so representative positions must use ball projection."""
-        base = super().infer(clip_path, job, report)
+        base = super().infer(clip_path, job, report, court)
         court_points = tuple(
             CourtKeypoint(index, (x, y), 0.99, (wx, wy))
             for index, (x, y, wx, wy) in enumerate(
@@ -124,9 +127,10 @@ class ManyPlayersProvider(FakeProvider):
         clip_path: Path,
         job: AIJobRequest,
         report: Callable[[float, str], None],
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
         """Replace the base observations with seven stable simultaneous tracks."""
-        base = super().infer(clip_path, job, report)
+        base = super().infer(clip_path, job, report, court)
         track_ids = tuple(range(1, 8))
         players = {
             frame: tuple(
@@ -166,9 +170,10 @@ class CourtSideEvidenceProvider(FakeProvider):
         clip_path: Path,
         job: AIJobRequest,
         report: Callable[[float, str], None],
+        court: CourtMatch | None = None,
     ) -> InferenceResult:
         """Expose conflicting court-side evidence for majority resolution."""
-        base = super().infer(clip_path, job, report)
+        base = super().infer(clip_path, job, report, court)
         strong_left = [(0.25, 0.5)] * 110 + [None] * 131
         uncertain = [(0.25, 0.5)] * 107 + [(0.75, 0.5)] * 13 + [None] * 121
         players = {
@@ -347,8 +352,9 @@ def test_pipeline_stores_group_activity_without_interpreting_it(tmp_path: Path) 
             clip_path: Path,
             job: AIJobRequest,
             report: Callable[[float, str], None],
+            court: CourtMatch | None = None,
         ) -> InferenceResult:
-            base = super().infer(clip_path, job, report)
+            base = super().infer(clip_path, job, report, court)
             return replace(
                 base,
                 group_activities={

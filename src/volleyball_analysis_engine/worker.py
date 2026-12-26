@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import sys
 from typing import cast
 
 from volleyball_monitoring_ai import (
@@ -23,8 +25,11 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.provider_work import ProviderWorkKind
 
 from .config import Settings
-from .fixed_court import FixedCourtLibrary
+from .court_finder import RECIPE as COURT_FIND_RECIPE
+from .court_finder import CourtFinder, build_court_artifact
+from .fixed_court import FixedCourtLibrary, marked_court
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
+from .jersey_numbers import JerseyNumberFinder
 from .mono_ball import MonoBall
 from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
@@ -104,7 +109,7 @@ def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
             ],
             "model_recipe_namespaces": ["analysis/base-every-frame-pose-v1"],
             "hardware": {"accelerator": "CUDA"},
-            "max_concurrency": settings.max_concurrency,
+            "max_concurrency": settings.analysis_concurrency,
         }
     ]
     if settings.reid_feature_enabled:
@@ -185,11 +190,17 @@ def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
                 "result_schema_versions": ["1.0.0"],
                 "accepted_input_artifact_kinds": ["DVR_INIT_SEGMENT", "DVR_MEDIA_SEGMENT"],
                 "produced_artifact_kinds": ["RALLY_SCAN_RESULT"],
-                "model_recipe_namespaces": [RALLY_SCAN_RECIPE],
+                "model_recipe_namespaces": [RALLY_SCAN_RECIPE, COURT_FIND_RECIPE],
                 "hardware": {"accelerator": "CUDA"},
                 "max_concurrency": 1,
             }
         )
+    work_capabilities = [
+        item
+        for item in work_capabilities
+        if settings.role == "all"
+        or (item["work_kind"] == "ANALYSIS") == (settings.role == "analysis")
+    ]
     return ProviderWorkCapabilities.model_validate(
         {
             "schema_version": "3.0.0",
@@ -254,8 +265,8 @@ def _analysis_job(
 
 async def run_provider_work_worker(settings: Settings) -> None:
     """Run the v2 base-analysis handler with multi-artifact completion."""
-    pipeline = build_pipeline(settings)
-    if settings.prewarm_models:
+    pipeline = build_pipeline(settings) if settings.role != "helpers" else None
+    if pipeline is not None and settings.prewarm_models:
         await asyncio.to_thread(
             pipeline.prepare,
             lambda progress, stage: LOGGER.info("model prewarm %.1f%% %s", progress * 100, stage),
@@ -268,7 +279,8 @@ async def run_provider_work_worker(settings: Settings) -> None:
         "capabilities": provider_work_capabilities(settings),
     }
     if settings.instance_id is not None:
-        config_options["instance_id"] = settings.instance_id
+        suffix = "" if settings.role != "helpers" else "-helpers"
+        config_options["instance_id"] = f"{settings.instance_id}{suffix}"
     client = ProviderWorkerClient(ProviderWorkerConfig(**config_options))  # type: ignore[arg-type]
 
     feature_nested = (
@@ -284,7 +296,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
             device=settings.device,
             batch_size=settings.reid_feature_batch_size,
         )
-        if settings.reid_feature_enabled
+        if settings.reid_feature_enabled and settings.role != "analysis"
         else None
     )
     feature_osnet = (
@@ -293,16 +305,20 @@ async def run_provider_work_worker(settings: Settings) -> None:
             checkpoint=settings.osnet_checkpoint,
             device=settings.device,
         )
-        if settings.reid_feature_enabled
+        if settings.reid_feature_enabled and settings.role != "analysis"
         else None
     )
     # Model instances and the X3D streamer retain mutable CUDA/runtime state.
-    # Provider work may download or upload concurrently, but GPU inference must
-    # be serialized unless each lease owns an isolated model instance.
-    gpu_work_lock = asyncio.Lock()
+    # Provider work may download or upload concurrently, but every model runs one job at a time.
+    reid_lock = asyncio.Lock()
 
     async def handle_analysis(context: ProviderWorkContext) -> None:
-        request = ProviderAnalysisJobRequest.model_validate(context.work.request)
+        if pipeline is None:
+            message = "analysis handler was invoked in the helper process"
+            raise RuntimeError(message)
+        payload = dict(context.work.request)
+        court = marked_court(payload.pop("court", None))
+        request = ProviderAnalysisJobRequest.model_validate(payload)
         if request.provider_job_id != context.work.provider_job_id:
             message = "provider analysis request/job ID mismatch"
             raise ValueError(message)
@@ -328,14 +344,15 @@ async def run_provider_work_worker(settings: Settings) -> None:
             )
             future.result(timeout=15)
 
-        async with gpu_work_lock:
-            result = await asyncio.to_thread(
-                pipeline.analyze_provider_work,
-                incoming,
-                clip_path,
-                report,
-                context.workspace / "artifacts" if settings.write_debug_artifacts else None,
-            )
+        # The pipeline lets one rally at a time into each of its models.
+        result = await asyncio.to_thread(
+            pipeline.analyze_provider_work,
+            incoming,
+            clip_path,
+            report,
+            context.workspace / "artifacts" if settings.write_debug_artifacts else None,
+            court,
+        )
         await context.complete(
             result_schema_version="1.0.0",
             artifacts=list(result.evidence.artifacts),
@@ -417,7 +434,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
             pose_chunks=ordered_chunks,
         )
         await context.report_progress(0.15, "extracting_reid_features_from_saved_pose")
-        async with gpu_work_lock:
+        async with reid_lock:
             result = await asyncio.to_thread(
                 build_reid_feature_artifacts,
                 request=request,
@@ -428,6 +445,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
                 candidate_count=settings.reid_feature_candidate_frames,
                 top_k=settings.reid_feature_selected_frames,
                 min_gap=settings.reid_feature_min_frame_gap,
+                use_kpr=settings.reid_kpr_enabled,
             )
         await context.report_progress(0.92, "uploading_reid_feature_evidence")
         await context.complete(result_schema_version="2.0.0", artifacts=list(result.artifacts))
@@ -563,10 +581,14 @@ async def run_provider_work_worker(settings: Settings) -> None:
             settings.rally_scan_root,
             device=settings.device,
             batch_size=settings.rally_scan_batch_size,
-            perception=getattr(pipeline.provider, "perception", None),
         )
-        if settings.rally_scan_enabled
+        if settings.rally_scan_enabled and settings.role != "analysis"
         else None
+    )
+
+    court_finder = CourtFinder(
+        None if rally_scanner is None else rally_scanner.perception,
+        FixedCourtLibrary.load(settings.fixed_court_root),
     )
 
     async def handle_rally_scan(context: ProviderWorkContext) -> None:
@@ -577,7 +599,8 @@ async def run_provider_work_worker(settings: Settings) -> None:
         if request.provider_job_id != context.work.provider_job_id:
             message = "provider rally scan request/job ID mismatch"
             raise ValueError(message)
-        if request.recipe_namespace != RALLY_SCAN_RECIPE:
+        finding = request.recipe_namespace == COURT_FIND_RECIPE
+        if not finding and request.recipe_namespace != RALLY_SCAN_RECIPE:
             message = f"unsupported rally scan recipe {request.recipe_namespace}"
             raise ValueError(message)
         await context.report_progress(0.01, "downloading_rally_scan_media")
@@ -586,7 +609,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
         for segment in request.segments:
             start_us, end_us = int(segment.capture_start_us), int(segment.capture_end_us)
             key = context.input_artifact(segment.media_artifact_id).sha256
-            if rally_scanner.has_seen(key, start_us):
+            if not finding and rally_scanner.has_seen(key, start_us):
                 sources.append(SourceSegment(None, start_us, end_us, key))
                 continue
             media = await context.download_artifact(
@@ -612,8 +635,17 @@ async def run_provider_work_worker(settings: Settings) -> None:
                 timeout=15
             )
 
-        async with gpu_work_lock:
-            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        if finding:
+            found = await asyncio.to_thread(court_finder.find, sources, int(request.core_start_us))
+            await context.complete(
+                result_schema_version="1.0.0",
+                artifacts=[build_court_artifact(request, found)],
+            )
+            return
+
+        # A match that is followed live cannot wait for a whole rally analysis. The scan is small
+        # and has its own copy of the model, so both run side by side.
+        rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
         await context.complete(
             result_schema_version="1.0.0",
             artifacts=[build_rally_scan_artifact(request, rallies)],
@@ -628,13 +660,51 @@ async def run_provider_work_worker(settings: Settings) -> None:
         handlers["REID_ASSOCIATION"] = handle_reid_association
     if settings.identity_preview_enabled:
         handlers["IDENTITY_PREVIEW_GENERATION"] = handle_identity_preview
-    await client.run_forever(handlers)
+    offered = {item.work_kind for item in config_options["capabilities"].work_capabilities}  # type: ignore[union-attr]
+    await client.run_forever({kind: work for kind, work in handlers.items() if kind in offered})
 
 
 async def run_worker(settings: Settings) -> None:
     """Connect forever and accept only versioned Provider Work leases."""
     settings.validate_online()
+    helpers = (
+        settings.rally_scan_enabled
+        or settings.reid_feature_enabled
+        or settings.reid_association_enabled
+        or settings.identity_preview_enabled
+    )
+    if settings.role == "all" and helpers:
+        await run_split_workers(settings)
+        return
     await run_provider_work_worker(settings)
+
+
+async def run_split_workers(settings: Settings) -> None:
+    """Run the analysis here and everything beside it in a second process."""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "volleyball_analysis_engine",
+        "worker",
+        env={**os.environ, "VOLLYAI_ROLE": "helpers"},
+    )
+    own = asyncio.create_task(
+        run_provider_work_worker(settings.model_copy(update={"role": "analysis"}))
+    )
+    other = asyncio.create_task(child.wait())
+    try:
+        # Without one of the two the engine is only half there: end both, the host starts it again.
+        await asyncio.wait({own, other}, return_when=asyncio.FIRST_COMPLETED)
+        if own.done():
+            own.result()
+        else:
+            message = f"the helper process ended with code {child.returncode}"
+            raise RuntimeError(message)
+    finally:
+        own.cancel()
+        if child.returncode is None:
+            child.terminate()
+            await child.wait()
 
 
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
@@ -666,7 +736,12 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
         )
         if mono is not None:
             mono.validate_assets()
-        return AnalysisPipeline(unified, PipelineConfig(), mono)
+        numbers = (
+            JerseyNumberFinder(settings.number_reader_weights, device=settings.device)
+            if settings.number_reader_weights.is_file()
+            else None
+        )
+        return AnalysisPipeline(unified, PipelineConfig(), mono, numbers)
     provider = VolleyballMultitaskObservationProvider(
         sdk_root=settings.multitask_sdk_root,
         checkpoint=settings.multitask_checkpoint,

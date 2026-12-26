@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -58,6 +59,23 @@ class IdentityPreviewArtifacts:
     result: IdentityPreviewResult
 
 
+@lru_cache(maxsize=4)
+def _people(chunks: tuple[bytes, ...]) -> tuple[tuple[Any, dict[int, dict[int, list[Any]]]], ...]:
+    """Read saved poses once for all players of a clip; each preview asks for one of them."""
+    read: list[tuple[Any, dict[int, dict[int, list[Any]]]]] = []
+    for data in chunks:
+        decoded = decode_person_pose_evidence_chunk(data)
+        frames: dict[int, dict[int, list[Any]]] = {}
+        for offset, observations in enumerate(decoded.frames):
+            tracks: dict[int, list[Any]] = {}
+            for observation in observations:
+                tracks.setdefault(observation.track_id, []).append(observation.frame_bbox)
+            frames[decoded.start_frame_index + offset] = tracks
+        head = (decoded.analysis_run_id, decoded.pose_recipe_namespace, decoded.start_frame_index)
+        read.append((head, frames))
+    return tuple(read)
+
+
 def _selected_boxes(
     *,
     request: IdentityPreviewJobRequest,
@@ -70,33 +88,25 @@ def _selected_boxes(
     if len(entries) != len(chunks):
         message = "preview pose chunk count does not match its manifest"
         raise ValueError(message)
-    for entry, chunk_bytes in zip(entries, chunks, strict=True):
+    for entry, chunk_bytes, (head, frames) in zip(entries, chunks, _people(chunks), strict=True):
         if hashlib.sha256(chunk_bytes).hexdigest() != entry.artifact.sha256.lower():
             message = f"preview pose chunk {entry.index} hash mismatch"
             raise ValueError(message)
-        decoded = decode_person_pose_evidence_chunk(chunk_bytes)
-        if (
-            decoded.analysis_run_id != request.analysis_run_id
-            or decoded.pose_recipe_namespace != manifest.pose_recipe.namespace
-            or decoded.start_frame_index != int(entry.start_frame_index)
+        if head != (
+            request.analysis_run_id,
+            manifest.pose_recipe.namespace,
+            int(entry.start_frame_index),
         ):
             message = f"preview pose chunk {entry.index} identity mismatch"
             raise ValueError(message)
-        for relative_index, observations in enumerate(decoded.frames):
-            frame_index = decoded.start_frame_index + relative_index
-            if frame_index not in expected_frames:
-                continue
-            matches = [
-                observation
-                for observation in observations
-                if observation.track_id == request.canonical_track_id
-            ]
+        for frame_index in expected_frames & frames.keys():
+            matches = frames[frame_index].get(request.canonical_track_id, [])
             if len(matches) != 1:
                 message = (
                     f"preview frame {frame_index} does not contain exactly one requested track"
                 )
                 raise ValueError(message)
-            boxes[frame_index] = matches[0].frame_bbox
+            boxes[frame_index] = matches[0]
     if set(boxes) != expected_frames:
         message = "preview pose evidence does not cover every selected frame"
         raise ValueError(message)
@@ -163,11 +173,13 @@ def _decode_preview_frames(
     frame_index = 0
     try:
         while frame_index <= maximum:
-            ok, frame = capture.read()
-            if not ok:
+            if not capture.grab():
                 break
             bbox = boxes.get(frame_index)
             if bbox is not None:
+                ok, frame = capture.retrieve()
+                if not ok:
+                    break
                 left, top, right, bottom = _pixel_box(
                     bbox,
                     padding=padding,

@@ -101,7 +101,8 @@ def correct_ball(
         if (ball.confidence or 0.5) >= LEAST_CONFIDENCE
     }
     weights = {frame: ball.confidence or 0.5 for frame, ball in sightings.items()}
-    balls = match_ball(seen, weights, size=width)
+    cuts = [start for start, _, _ in flight.cameras if start > 0]
+    balls = match_ball(seen, weights, size=width, cuts=cuts)
     rough = FilmClock.read(balls, frames=frames + 2, fps=flight.fps, size=width)
     clock = rough.times.copy()
     positions = dict(flight.positions)

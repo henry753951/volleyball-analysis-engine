@@ -63,8 +63,10 @@ class TouchSigns:
         count: int,
         fps: float,
         aspect_ratio: float,
+        times: Array | None = None,
     ) -> None:
-        """Keep what the clip shows."""
+        """Keep what the clip shows; `times` says when each frame was taken."""
+        self.times = np.arange(count) / fps if times is None else times[:count]
         self.balls, self.players, self.poses, self.actions = balls, players, poses, actions
         self.phases, self.groups = phases, groups
         self.count, self.fps, self.aspect_ratio = count, fps, aspect_ratio
@@ -159,7 +161,7 @@ class TouchSigns:
         return np.cumsum(steps, axis=0)
 
     def _add_motion(self) -> None:
-        times = np.arange(self.count) / self.fps
+        times = self.times
         places = np.where(self.seen[:, None] > 0, self.ball - self._camera(), 0.0)
         sums = _sums(
             np.column_stack(
@@ -320,6 +322,7 @@ class TouchSigns:
             end_frame=self.count - 1,
             fps=self.fps,
             aspect_ratio=self.aspect_ratio,
+            times=self.times,
         )
         values = np.zeros(self.count)
         for flight in flights:

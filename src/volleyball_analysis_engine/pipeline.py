@@ -32,6 +32,7 @@ from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
 from .attack_reader import AttackReader
 from .ball_correction import CorrectedBall, correct_ball
 from .ball_flight import detect_flight_contacts
+from .contact_detection import MIN_BALL_CONFIDENCE
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
 from .geometry import estimate_homography, project_normalized_frame_point
@@ -51,6 +52,7 @@ from .hit_type import (
 from .inference import InferenceResult, ObservationProvider
 from .jersey_numbers import JerseyNumber, JerseyNumberFinder
 from .launch_speed import Place, launch_speed
+from .match_ball import match_ball
 from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
 from .opening import ball_from_other_end, is_at_end_line
 from .records import (
@@ -279,6 +281,7 @@ class AnalysisPipeline:
                 else self.provider.infer(clip_path, job, reporter, court=court)
             )
         model_end = perf_counter()
+        inferred = self._with_match_ball(inferred)
         source_last_frame = inferred.frame_count - 1
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
@@ -1265,6 +1268,20 @@ class AnalysisPipeline:
         except Exception:
             LOGGER.exception("shirt numbers could not be read")
             return ()
+
+    @staticmethod
+    def _with_match_ball(inferred: InferenceResult) -> InferenceResult:
+        """Forget the other balls of the hall before anything is concluded from them."""
+        width, height = inferred.frame_width, inferred.frame_height
+        places = {
+            frame: (ball.frame_pos[0] * width, ball.frame_pos[1] * height)
+            for frame, ball in inferred.balls.items()
+            if ball.confidence is None or ball.confidence >= MIN_BALL_CONFIDENCE
+        }
+        weights = {frame: ball.confidence or 0.5 for frame, ball in inferred.balls.items()}
+        cuts = [start for start in inferred.metadata.get("shot_starts", ()) if start > 0]
+        kept = match_ball(places, weights, size=width, cuts=cuts)
+        return replace(inferred, balls={frame: inferred.balls[frame] for frame in kept})
 
     def _lift_ball(
         self, clip_path: Path, inferred: InferenceResult, hits: list[Hit]

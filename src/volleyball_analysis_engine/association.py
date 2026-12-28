@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import hypot
 from statistics import median
@@ -465,6 +466,32 @@ def associate_hit(
             return HitAssociation(ball, player, frame_index, mode, score, pose_audit)
     mode = "terminal_ground_candidate" if is_terminal else "no_player"
     return HitAssociation(ball, None, ball.frame_index, mode, None, pose_audit)
+
+
+def with_known_hitter(
+    found: HitAssociation,
+    *,
+    track: int,
+    anchor_frame: int,
+    balls: dict[int, BallObservation],
+    players: Mapping[int, Sequence[PlayerObservation]],
+    radius: int,
+) -> HitAssociation:
+    """Keep a hitter whom the rest of the rally names, also when the hand was not close enough."""
+    if found.player is not None:
+        return found
+    frames = _nearby_frames(
+        anchor_frame,
+        lower_frame=max(0, anchor_frame - radius),
+        upper_frame=anchor_frame + radius,
+        radius=radius,
+    )
+    for frame in frames:
+        player = next((p for p in players.get(frame, ()) if p.track_id == track), None)
+        ball = balls.get(frame, found.ball)
+        if player is not None and ball is not None:
+            return HitAssociation(ball, player, frame, "known_from_rally", None, found.evidence)
+    return found
 
 
 def classify_action(

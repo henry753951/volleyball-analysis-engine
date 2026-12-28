@@ -180,3 +180,13 @@ def refine_hit_type(
     ):
         return "setting"
     return label
+
+
+def no_attack(label: str, motion: BallMotion | None, *, previous: str | None) -> str:
+    """Name a touch that the whole rally says is no attack, although it looks like one."""
+    if label == "blocking" and previous in {"spiking", "blocking"}:
+        return label
+    if label not in {"spiking", "blocking"}:
+        return label
+    overhead = motion is not None and motion.reach <= FINGER_REACH
+    return "setting" if overhead and previous != "serving" else "digging"

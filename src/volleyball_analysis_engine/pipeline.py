@@ -27,7 +27,9 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
-from .association import HitAssociation, associate_hit
+from .association import HitAssociation, associate_hit, with_known_hitter
+from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
+from .attack_reader import AttackReader
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
@@ -42,6 +44,7 @@ from .hit_type import (
     likely_touch,
     measure_ball_motion,
     next_side,
+    no_attack,
     refine_hit_type,
 )
 from .inference import InferenceResult, ObservationProvider
@@ -149,6 +152,19 @@ class AnalysisProviderWorkResult:
 class _AnalysisExecution:
     bundle: AnalysisDataBundle
     evidence: AnalysisEvidenceArtifacts | None
+
+
+SERVE_APART_S = 0.25
+
+
+def _only(
+    players: dict[int, tuple[PlayerObservation, ...]], track: int
+) -> dict[int, tuple[PlayerObservation, ...]]:
+    """Leave one player on the court, who is known to have played the ball."""
+    return {
+        frame: tuple(item for item in items if item.track_id == track)
+        for frame, items in players.items()
+    }
 
 
 class AnalysisPipeline:
@@ -286,6 +302,10 @@ class AnalysisPipeline:
             phases={
                 self._map_frame(frame, source_last_frame, destination_frames): phase
                 for frame, phase in inferred.ball_phases.items()
+            },
+            groups={
+                self._map_frame(frame, source_last_frame, destination_frames): activity.label
+                for frame, activity in inferred.group_activities.items()
             },
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
@@ -626,6 +646,7 @@ class AnalysisPipeline:
         actions: dict[tuple[int, int], ActionObservation],
         poses: dict[int, tuple[PersonPoseObservation, ...]],
         phases: Mapping[int, str] | None = None,
+        groups: Mapping[int, str] | None = None,
         frame_width: int,
         frame_height: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -751,6 +772,23 @@ class AnalysisPipeline:
         if not human_specs:
             touches = [(spec.anchor / fps, toucher[spec.key_point_id]) for spec in specs]
             specs = specs[first_touch_in_play(touches) :]
+        reader = (
+            AttackReader(
+                balls=balls,
+                players=players,
+                poses=poses,
+                actions=actions,
+                phases=phases,
+                groups=groups or {},
+                fps=fps,
+                aspect_ratio=frame_width / frame_height,
+            )
+            if phases
+            else None
+        )
+        if reader is not None and not human_specs:
+            specs = self._with_serve(job, reader, specs, first_anchor, fps=fps)
+        attacks = [] if reader is None else reader.read([spec.anchor for spec in specs])
         served_at: int | None = None
         expected_side: CourtSide = "unknown"
         current_label: str | None = None
@@ -758,13 +796,17 @@ class AnalysisPipeline:
             anchor = spec.anchor
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
             next_anchor = specs[index + 1].anchor if index + 1 < len(specs) else total_frames
+            opens_rally = index == 0 and bool(job.boundaries)
+            attack = bool(index and attacks and attacks[index].chance > ATTACK_THRESHOLD)
+            server = reader.server(anchor) if reader is not None and opens_rally else None
+            hitter = attacks[index].attacker if attack else server
             association = associate_hit(
                 anchor_frame=anchor,
                 previous_anchor_frame=previous_anchor,
                 next_anchor_frame=next_anchor,
                 is_terminal=spec.is_terminal,
                 balls=balls,
-                players=players,
+                players=players if hitter is None else _only(players, hitter),
                 actions=actions,
                 poses=poses,
                 frame_width=frame_width,
@@ -773,6 +815,15 @@ class AnalysisPipeline:
                 expected_side=expected_side,
                 after_attack=current_label in {"spiking", "blocking"},
             )
+            if hitter is not None:
+                association = with_known_hitter(
+                    association,
+                    track=hitter,
+                    anchor_frame=anchor,
+                    balls=balls,
+                    players=players,
+                    radius=hit_type_radius * 2,
+                )
             played_from = expected_side
             expected_side, previous_label, current_label = "unknown", current_label, None
             actor = self._actor(
@@ -799,7 +850,9 @@ class AnalysisPipeline:
                         action.label,
                         motion_at(anchor, association),
                         association,
-                        opens_rally=index == 0 and bool(job.boundaries),
+                        opens_rally=opens_rally,
+                        serves=server is not None,
+                        attack=attack if attacks else None,
                         receives_serve=served_at is not None
                         and index == 1
                         and anchor - served_at <= RECEPTION_SECONDS * fps,
@@ -875,6 +928,30 @@ class AnalysisPipeline:
                 }
             )
         return events, contact_suggestions
+
+    @staticmethod
+    def _with_serve(
+        job: AIJobRequest,
+        reader: AttackReader,
+        specs: Sequence[_EventSpec],
+        start: int,
+        *,
+        fps: float,
+    ) -> list[_EventSpec]:
+        """Add the serve when the hands of the server were too far from the ball to be seen."""
+        if not specs:
+            return []
+        frame = reader.serve_before(start, specs[0].anchor - round(SERVE_APART_S * fps))
+        if frame is None:
+            return list(specs)
+        name = f"volleyball-contact:{job.rally_submission_id}:{frame}:serve:v1"
+        serve = replace(
+            specs[0],
+            anchor=frame,
+            key_point_id=str(uuid5(NAMESPACE_URL, name)),
+            detection={"method": "ball_state_serve_v1"},
+        )
+        return [serve, *specs]
 
     @staticmethod
     def _rally_span(job: AIJobRequest) -> tuple[int, int]:
@@ -969,12 +1046,18 @@ class AnalysisPipeline:
         follows_set: bool,
         previous: str | None = None,
         same_side: bool = False,
+        serves: bool = False,
+        attack: bool | None = None,
     ) -> str:
         """Combine the hitter's action with the ball and the place in the rally."""
+        if serves:
+            return "serving"
+        if attack:
+            return "spiking"
         court = None if association.player is None else association.player.court_pos
         if opens_rally and is_serve(motion, None if court is None else court[0]):
             return "serving"
-        return refine_hit_type(
+        label = refine_hit_type(
             model_label
             if model_label in BALL_ACTIONS
             else likely_touch(previous, same_side=same_side),
@@ -985,6 +1068,7 @@ class AnalysisPipeline:
             follows_set=follows_set,
             hand_distance=association.hand_distance,
         )
+        return label if attack is None else no_attack(label, motion, previous=previous)
 
     @staticmethod
     def contact_action(

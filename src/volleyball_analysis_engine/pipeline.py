@@ -30,6 +30,7 @@ from .artifacts import write_inference_artifacts
 from .association import HitAssociation, associate_hit, with_known_hitter
 from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
 from .attack_reader import AttackReader
+from .ball_correction import CorrectedBall, correct_ball
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
@@ -353,31 +354,32 @@ class AnalysisPipeline:
             lift_start - read_start,
             perf_counter() - lift_start,
         )
+
+        def source_of(frame: int) -> int:
+            return self._map_frame(frame, destination_frames - 1, inferred.frame_count)
+
         if not job.key_points:
             self._complete_opening(
                 job,
                 events,
                 flight,
                 players_by_frame,
-                source_frame=lambda frame: self._map_frame(
-                    frame, destination_frames - 1, inferred.frame_count
-                ),
+                source_frame=source_of,
                 clip_frame=lambda frame: self._map_frame(
                     frame, source_last_frame, destination_frames
                 ),
             )
-        if flight is not None:
+        corrected = (
+            None if flight is None else self._correct_ball(events, flight, inferred, source_of)
+        )
+        if flight is not None and corrected is not None:
+            flight = corrected.flight
             self._add_flight(
                 events,
                 flight,
-                lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
+                source_of,
             )
-            self._add_launches(
-                events,
-                flight,
-                inferred,
-                lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
-            )
+            self._add_launches(events, corrected, inferred, source_of)
         tracks = self._build_tracks(frames)
         paths = self._build_paths(events)
 
@@ -1384,20 +1386,37 @@ class AnalysisPipeline:
         }
 
     @staticmethod
-    def _add_launches(
+    def _correct_ball(
         events: list[dict[str, Any]],
         flight: BallFlight,
         inferred: InferenceResult,
         source_frame: Callable[[int], int],
+    ) -> CorrectedBall:
+        """Let the 3D ball meet the ball in the pictures; uncorrected is better than none."""
+        touches = [
+            (source_frame(int(event["anchor_frame_index"])), *_hit_of(event)) for event in events
+        ]
+        try:
+            return correct_ball(
+                flight,
+                inferred.balls,
+                touches,
+                frames=inferred.frame_count,
+                size=(inferred.frame_width, inferred.frame_height),
+            )
+        except Exception:
+            LOGGER.exception("the 3D ball could not be corrected")
+            return CorrectedBall(flight, (), np.arange(inferred.frame_count + 2) / flight.fps, {})
+
+    @staticmethod
+    def _add_launches(
+        events: list[dict[str, Any]],
+        corrected: CorrectedBall,
+        inferred: InferenceResult,
+        source_frame: Callable[[int], int],
     ) -> None:
         """Measure serves and attacks on the film: the smooth 3D path is too slow for them."""
-        balls = {
-            frame: (
-                ball.frame_pos[0] * inferred.frame_width,
-                ball.frame_pos[1] * inferred.frame_height,
-            )
-            for frame, ball in inferred.balls.items()
-        }
+        flight = corrected.flight
         for index, event in enumerate(events):
             label, place = _hit_of(event)
             if label not in {"serving", "spiking"}:
@@ -1420,16 +1439,28 @@ class AnalysisPipeline:
                     end = (touched, Place((there[1] * 9, there[0] * 18, height), RECEIVER_SIGMA))
             launch = launch_speed(
                 shot[2],
-                balls,
+                corrected.balls,
                 anchor,
                 fps=inferred.fps,
                 start=Place((place[1] * 9, place[0] * 18, HAND_HEIGHT_M), HITTER_SIGMA),
                 end=end,
                 until=stop,
+                clock=corrected.clock,
             )
+            way = None
+            if end is not None and end[0] > anchor:
+                there_m = np.subtract(end[1].point, (place[1] * 9, place[0] * 18, HAND_HEIGHT_M))
+                way = float(np.linalg.norm(there_m)), (end[0] - anchor) / inferred.fps
+            speed = corrected.speed(anchor, launch and launch.speed_mps, way)
             measured["speed_method"] = "sight_lines_v1"
-            if launch is not None:
-                measured["speed_after_mps"] = round(launch.speed_mps, 1)
+            if speed is not None:
+                measured["speed_after_mps"] = round(speed, 1)
+                # Drawn from the path that is shown, so the measured stretch lies on it.
+                measured["speed_path"] = [
+                    [round(after, 3), *(round(value, 2) for value in place_m)]
+                    for after, *place_m in corrected.path(anchor)
+                ]
+            if speed is not None and launch is not None and not measured["speed_path"]:
                 measured["speed_path"] = [
                     [
                         round((launch.frames[step] - anchor) / inferred.fps, 3),
@@ -1437,7 +1468,7 @@ class AnalysisPipeline:
                     ]
                     for step, (across, along, height) in enumerate(launch.path)
                 ]
-            elif label == "spiking":
+            if speed is None and label == "spiking":
                 # Too short before the block: no figure is better than the smoothed one.
                 measured["speed_after_mps"] = None
 

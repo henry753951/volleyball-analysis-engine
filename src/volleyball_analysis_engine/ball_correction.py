@@ -1,0 +1,141 @@
+"""Bring the 3D ball of a rally together with the ball in the picture, touch by touch."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+from numpy.typing import NDArray
+
+from .film_clock import FilmClock
+from .flight_fit import LEAST_CONFIDENCE, Flight, Touch, fit_flights
+from .launch_speed import way_speed
+from .match_ball import match_ball
+from .mono_ball import BallFlight
+from .records import BallObservation
+
+Array = NDArray[np.float64]
+KINDS = {
+    "serving": "serve",
+    "spiking": "spike",
+    "blocking": "block",
+    "setting": "set",
+    "digging": "dig",
+}
+"""What a player does, and what that says about the height of the ball."""
+SAME_TOUCH_S = 0.14
+AGREES, CONFIRMS = 1.33, 1.45
+"""Two measures of one speed may differ by this factor."""
+LEAST_ALONE_S = 0.1
+SHOWN_S = 0.3
+
+
+@dataclass(frozen=True, slots=True)
+class CorrectedBall:
+    """The corrected path, the flights it is made of and the time of every frame."""
+
+    flight: BallFlight
+    flights: tuple[Flight, ...]
+    clock: Array
+    balls: Mapping[int, tuple[float, float]]
+    """Places of the ball of the match in the picture, in pixels."""
+
+    def leaving(self, frame: int) -> Flight | None:
+        """Return the flight that a touch at this frame begins."""
+        reach = SAME_TOUCH_S * self.flight.fps
+        near = [item for item in self.flights if item.good and abs(item.first - frame) <= reach]
+        return min(near, key=lambda item: abs(item.first - frame), default=None)
+
+    def speed(
+        self, frame: int, measured: float | None, way: tuple[float, float] | None
+    ) -> float | None:
+        """Speed after a touch in metres per second.
+
+        `measured` is what the first pictures after the touch say, `way` how many metres it is to
+        the next player and how many seconds the ball takes.
+        """
+        flight = self.leaving(frame)
+        if flight is None:
+            return measured
+        speed = float(np.linalg.norm(flight.speed))
+        if measured is not None:
+            agrees = 1 / AGREES < speed / max(measured, 0.1) < AGREES
+            return float(np.sqrt(speed * measured)) if agrees else measured
+        if way is not None:
+            told = way_speed(*way)
+            confirms = 1 / CONFIRMS < speed / max(told, 0.1) < CONFIRMS
+            return float(np.sqrt(speed * told)) if confirms else None
+        seen = self.clock[flight.fits[-1]] - self.clock[flight.fits[0]]
+        return speed if seen >= LEAST_ALONE_S else None
+
+    def path(self, frame: int) -> list[tuple[float, float, float, float]]:
+        """Seconds after a touch and the place of the ball then, for the start of its flight."""
+        flight = self.leaving(frame)
+        if flight is None:
+            return []
+        last = min(flight.last, flight.first + round(SHOWN_S * self.flight.fps))
+        return [
+            ((item - frame) / self.flight.fps, *self.flight.positions[item])
+            for item in range(flight.first, last + 1)
+            if item in self.flight.positions
+        ]
+
+
+def correct_ball(
+    flight: BallFlight,
+    sightings: Mapping[int, BallObservation],
+    touches: Sequence[tuple[int, str | None, tuple[float, float] | None]],
+    *,
+    frames: int,
+    size: tuple[int, int],
+) -> CorrectedBall:
+    """Correct every shot.
+
+    A touch is a frame, what the player did and where on the court, 0-1 along and across.
+    """
+    width, height = size
+    seen = {
+        frame: (ball.frame_pos[0] * width, ball.frame_pos[1] * height)
+        for frame, ball in sightings.items()
+        if (ball.confidence or 0.5) >= LEAST_CONFIDENCE
+    }
+    weights = {frame: ball.confidence or 0.5 for frame, ball in sightings.items()}
+    balls = match_ball(seen, weights, size=width)
+    rough = FilmClock.read(balls, frames=frames + 2, fps=flight.fps, size=width)
+    clock = rough.times.copy()
+    positions = dict(flight.positions)
+    cameras = list(flight.cameras)
+    flights: list[Flight] = []
+    for index, (start, stop, camera) in enumerate(flight.cameras):
+        fitted = fit_flights(
+            camera,
+            balls,
+            flight.positions,
+            [
+                Touch(
+                    frame,
+                    KINDS.get(label or "", ""),
+                    None if place is None else (place[1] * 9, place[0] * 18),
+                )
+                for frame, label, place in touches
+                if start < frame < stop
+            ],
+            first=start,
+            last=stop - 1,
+            clock=rough,
+        )
+        for frame in range(start, stop):
+            positions.pop(frame, None)
+        positions.update(fitted.positions)
+        flights.extend(fitted.flights)
+        if fitted.clock is not None and fitted.camera is not None:
+            clock[start:stop] = fitted.clock.times[start:stop]
+            cameras[index] = (start, stop, fitted.camera)
+    corrected = replace(
+        flight,
+        positions=positions,
+        cameras=tuple(cameras),
+        metadata={**flight.metadata, "correction": "flights_v1"},
+    )
+    return CorrectedBall(corrected, tuple(flights), clock, balls)

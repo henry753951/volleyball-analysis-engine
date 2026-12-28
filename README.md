@@ -114,6 +114,14 @@ computer with an NVIDIA card, Docker and the NVIDIA Container Toolkit. `scripts/
 this repository, copies the private models over SSH from a computer that has them, builds and
 starts the worker. Work is then shared between all workers. Run it again to update.
 
+## The 3D ball
+
+Mono gives every rally one smooth 3D path. `ball_correction.py` then puts it right: other balls of the
+hall are dropped (`match_ball.py`), repeated and missing pictures of the film get their true time
+(`film_clock.py`), and every flight between two touches is fitted with gravity and drag to the ball in
+the pictures, to the players and to the floor (`flight_fit.py`). Hidden stretches are filled from it,
+and the speeds of serves and attacks come from the same flights.
+
 ## Rally scan
 
 A scan remembers what it saw of each media piece, so a capture that is followed live is looked at

@@ -140,8 +140,12 @@ def launch_speed(
     start: Place,
     end: tuple[int, Place] | None,
     until: int | None = None,
+    clock: Array | None = None,
 ) -> Launch | None:
-    """Measure the ball after one hit; `balls` are places in the picture in pixels."""
+    """Measure the ball after one hit; `balls` are places in the picture in pixels.
+
+    `clock` says when each frame was taken, for films that repeat pictures.
+    """
     last = anchor + round(MOST_FRAMES_S * fps) + round(LATEST_S * fps)
     if until is not None:
         last = min(last, until)
@@ -167,7 +171,9 @@ def launch_speed(
     for first_frame in sorted(sights):
         if first_frame > anchor + round(LATEST_S * fps):
             break
-        launch = _longest(camera, sights, first_frame, least, fps=fps, start=start, end=end)
+        launch = _longest(
+            camera, sights, first_frame, least, fps=fps, start=start, end=end, clock=clock
+        )
         if launch is not None and slowest <= launch.speed_mps <= limit:
             found.append(launch)
     long = [item for item in found if (item.frames[-1] - item.frames[0]) / fps >= ENOUGH_S]
@@ -184,6 +190,11 @@ def launch_speed(
     scale = speed / best.speed_mps
     x, y, z = best.velocity
     return replace(best, speed_mps=speed, velocity=(x * scale, y * scale, z * scale))
+
+
+def way_speed(way: float, seconds: float) -> float:
+    """Give the launch speed that brings a ball this many metres in this time."""
+    return _from_flight(way, seconds)[0]
 
 
 def _from_flight(way: float, seconds: float) -> tuple[float, float]:
@@ -204,6 +215,7 @@ def _longest(
     fps: float,
     start: Place,
     end: tuple[int, Place] | None,
+    clock: Array | None,
 ) -> Launch | None:
     """Take as many frames as still belong to one thrown ball."""
     frames = [
@@ -212,14 +224,18 @@ def _longest(
         if first_frame <= frame <= first_frame + round(MOST_FRAMES_S * fps)
     ]
     chosen: Launch | None = None
+
+    def since(frame: int) -> float:
+        if clock is None or frame >= len(clock):
+            return (frame - first_frame) / fps
+        return float(clock[frame] - clock[first_frame])
+
     for count in sorted({least, *range(least, len(frames) + 1, 2), len(frames)}):
         used = frames[:count]
         if len(used) < least or used[-1] - used[0] > (len(used) - 1) * 1.6 + 1:
             break
-        target = (
-            None if end is None or end[0] <= used[-1] else ((end[0] - first_frame) / fps, end[1])
-        )
-        lines = [((frame - first_frame) / fps, *sights[frame]) for frame in used]
+        target = None if end is None or end[0] <= used[-1] else (since(end[0]), end[1])
+        lines = [(since(frame), *sights[frame]) for frame in used]
         solved = _solve(lines, camera.center, start, target)
         if solved is None or solved[2] > WORST_RMS_PX:
             break

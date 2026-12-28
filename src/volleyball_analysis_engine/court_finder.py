@@ -18,17 +18,15 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
 
-from .fixed_court import CourtMatch, FixedCourtLibrary
-from .multitask_provider import COURT60_WORLD_XY
-from .rally_scan import SourceSegment
-from .unified_perception import INPUT_HEIGHT, INPUT_WIDTH, ClipState, UnifiedPerception
-from .unified_provider import COURT60_FROM_17
+from .fixed_court import FixedCourtLibrary, project
+from .perframe_provider import LANDMARKS, court_matrix
+from .rally_scan import SampleRunner, SourceSegment
 
 RECIPE = "court-find/single-view-v1"
 LOOKS = 5
 """Frames that are asked, so that a player on a line in one of them does not decide."""
 SPACING_SECONDS = 0.4
-MOTION_STEP_SECONDS = 1 / 30
+MAXIMUM_SHIFT = 0.04
 MINIMUM_VOTES = 2
 
 Matrix = NDArray[np.float64]
@@ -43,112 +41,97 @@ class FoundCourt:
     source: str
 
 
-def fit_court(points: NDArray[np.float64]) -> Matrix | None:
-    """Fit the court plane to 60 normalized court points."""
-    world = np.asarray(COURT60_WORLD_XY, np.float64)
-    size = np.asarray([1920.0, 1080.0])
-    matrix, _ = cast(
-        "tuple[Matrix | None, Any]", cv2.findHomography(world, points * size, cv2.RANSAC, 6.0)
-    )
-    if matrix is None:
+def settle(looks: Sequence[Matrix | None], *, target: int) -> FoundCourt | None:
+    """Use a consensus of projected court lines, anchored to the requested camera view."""
+    samples: list[tuple[int, Matrix]] = []
+    for index, matrix in enumerate(looks):
+        if matrix is None:
+            continue
+        points = project(matrix, LANDMARKS)
+        if np.isfinite(points).all():
+            samples.append((index, points))
+    if not samples:
         return None
-    return np.diag([1 / size[0], 1 / size[1], 1.0]) @ matrix
-
-
-def settle(looks: Sequence[tuple[NDArray[np.float64], float, bool]]) -> FoundCourt | None:
-    """Join the 17 points of several looks at the same still view."""
-    sure = [(points, score) for points, score, valid in looks if valid]
-    if len(sure) < min(MINIMUM_VOTES, len(looks)):
+    # A nearby cut must not replace the selected view with the more frequent one.
+    _, reference = min(samples, key=lambda item: abs(item[0] - target))
+    agreed = [
+        points
+        for _, points in samples
+        if np.median(np.linalg.norm(points - reference, axis=1)) <= MAXIMUM_SHIFT
+    ]
+    if len(agreed) < min(MINIMUM_VOTES, len(looks)):
         return None
-    points = np.median(np.stack([item[0] for item in sure]), axis=0)
-    matrix = fit_court(COURT60_FROM_17 @ points)
-    if matrix is None:
+    typical = np.median(np.stack(agreed), axis=0)
+    matrix, _ = cast("tuple[Matrix | None, Any]", cv2.findHomography(LANDMARKS, typical))
+    if matrix is None or not np.isfinite(matrix).all() or not matrix[2, 2]:
         return None
-    return FoundCourt(matrix, float(np.median([item[1] for item in sure])), "model")
+    return FoundCourt(matrix, len(agreed) / len(looks), "model")
 
 
 class CourtFinder:
-    """Ask the scan model, and then the measured cameras, for the court of one view."""
+    """Ask the shared runner, then match a measured view if no reliable court is found."""
 
-    def __init__(self, perception: UnifiedPerception | None, library: FixedCourtLibrary) -> None:
-        """Share the model with the rally scan of the same process."""
-        self.perception = perception
+    def __init__(self, runner: SampleRunner | None, library: FixedCourtLibrary) -> None:
+        """Share the runner and its loaded weights with rally scanning."""
+        self.runner = runner
         self.library = library
 
     def find(self, segments: Sequence[SourceSegment], at_us: int) -> FoundCourt:
-        """Return the court around ``at_us``."""
-        segment = next((item for item in segments if item.end_us > at_us), segments[-1])
-        frames = _frames(segment, at_us)
-        found = None
-        if self.perception is not None and frames:
-            looks: list[tuple[NDArray[np.float64], float, bool]] = []
-            for start in range(0, len(frames), self.perception.batch_size):
-                batch = frames[start : start + self.perception.batch_size]
-                seen = self.perception.infer(
-                    [item[1] for item in batch], [13.0] * len(batch), [], ClipState()
-                )
-                looks.extend(
-                    (np.asarray(item.court_points, np.float64), item.court_score, item.court_valid)
-                    for item in seen
-                )
-            found = settle(looks)
-        if found is None and frames:
-            view = self.library.match_frame(frames[len(frames) // 2][0])
+        """Return the court around the requested presentation time."""
+        segment = next((item for item in segments if item.start_us <= at_us < item.end_us), None)
+        if segment is None:
+            return FoundCourt(None, 0.0, "none")
+        frames, target = _frames(segment, at_us)
+        if frames and self.runner is not None:
+            rows = self.runner.sample_frames(frames, fps=1 / SPACING_SECONDS)
+            if len(rows) != len(frames):
+                message = "court finder expected one observation per image"
+                raise ValueError(message)
+            shot = rows[target].get("shot")
+            looks = [court_matrix(row) if row.get("shot") == shot else None for row in rows]
+            found = settle(looks, target=target)
+            if found:
+                return found
+        if frames:
+            view = self.library.match_frame(frames[target])
             if view is not None:
-                match = CourtMatch(view[0].name, view[1] @ view[0].court_to_image, view[2])
-                found = FoundCourt(match.court_to_image, 1.0, "measured")
-        return found or FoundCourt(None, 0.0, "none")
+                return FoundCourt(view[1] @ view[0].court_to_image, 1.0, "measured")
+        return FoundCourt(None, 0.0, "none")
 
 
-def _frames(
-    segment: SourceSegment, at_us: int
-) -> list[tuple[NDArray[np.uint8], tuple[NDArray[np.uint8], NDArray[np.uint8], NDArray[np.uint8]]]]:
-    """Read some moments around ``at_us``: the picture, and the triplet that the model takes."""
+def _frames(segment: SourceSegment, at_us: int) -> tuple[list[NDArray[np.uint8]], int]:
+    """Read up to five BGR frames and keep the selected index, even at a segment edge."""
+    if segment.path is None:
+        return [], 0
     capture = cv2.VideoCapture(str(segment.path))
     try:
-        fps = float(capture.get(cv2.CAP_PROP_FPS)) or 30.0
-        count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        middle = round((at_us - segment.start_us) * fps / 1e6)
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        if not np.isfinite(fps) or fps <= 0:
+            return [], 0
+        count = max(1, round((segment.end_us - segment.start_us) * fps / 1e6))
+        middle = min(round((at_us - segment.start_us) * fps / 1e6), count - 1)
         step = max(1, round(SPACING_SECONDS * fps))
-        stride = max(1, round(MOTION_STEP_SECONDS * fps))
-        first = 2 * stride
         wanted = {
-            min(max(middle + offset * step, first), max(first, count - 1))
+            middle + offset * step
             for offset in range(-(LOOKS // 2), LOOKS // 2 + 1)
+            if 0 <= middle + offset * step < count
         }
-        needed = {index - back * stride for index in wanted for back in range(3)}
         kept: dict[int, NDArray[np.uint8]] = {}
-        # A stored piece starts at a key frame, so reading on is exact where seeking is not.
-        for index in range(max(needed) + 1):
+        # Reading forward from the key frame avoids imprecise seeking.
+        for index in range(max(wanted) + 1):
             if not capture.grab():
                 break
-            if index in needed:
+            if index in wanted:
                 success, frame = capture.retrieve()
                 if success:
                     kept[index] = np.asarray(frame, np.uint8)
     finally:
         capture.release()
-
-    def small(frame: NDArray[np.uint8]) -> NDArray[np.uint8]:
-        image = cv2.resize(frame, (INPUT_WIDTH, INPUT_HEIGHT), interpolation=cv2.INTER_AREA)
-        return np.asarray(image[:, :, ::-1], np.uint8)
-
     if not kept:
-        return []
-    whole = [
-        index for index in sorted(wanted) if {index, index - stride, index - 2 * stride} <= {*kept}
-    ]
-    if not whole:
-        last = kept[max(kept)]
-        still = small(last)
-        return [(last, (still, still, still))]
-    return [
-        (
-            kept[index],
-            (small(kept[index]), small(kept[index - stride]), small(kept[index - 2 * stride])),
-        )
-        for index in whole
-    ]
+        return [], 0
+    positions = list(kept)
+    target = min(range(len(positions)), key=lambda i: abs(positions[i] - middle))
+    return list(kept.values()), target
 
 
 def build_court_artifact(request: RallyScanJobRequest, found: FoundCourt) -> ProviderResultArtifact:

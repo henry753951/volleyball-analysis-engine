@@ -5,11 +5,10 @@ Docker-first worker for running the external AI side of
 
 ```text
 canonical clip
-→ multitask or unified model inference on every target frame
+→ per-frame perception on every target frame
   (person/ball/action + Court60 + COCO-17 pose + group activity in one pass)
-→ OSNet appearance embeddings
-→ upstream DeepEIOU run-local tracking
-→ selective SAM3 correction only for low-margin/gap ambiguity windows
+→ shot-local tracking, projected feet and court calibration
+→ Mono ball reconstruction from the same 2D detections and video crops
 → versioned ReID evidence jobs with co-visibility cannot-links (separate from Local IDs)
 → ball-flight contact proposal detection between explicit segment START/END boundaries
 → contact-to-player association
@@ -38,10 +37,16 @@ group activity. Tracking, contacts, association and the wire format are shared.
 
 | Value | Model | Assets |
 |---|---|---|
-| `multitask` (default) | Volleyball inference SDK v2, five centered frames | `VOLLYAI_MULTITASK_CHECKPOINT` |
-| `unified` | One frame plus two earlier motion frames | `VOLLYAI_RALLY_SCAN_ROOT`, shared with the rally scan |
+| `perframe` (default) | Host per-frame predictor, tracker and court. Mono uses its ball centers. | `VOLLYAI_PERFRAME_ROOT` |
+| `multitask` | Volleyball inference SDK v2, five centered frames | `VOLLYAI_MULTITASK_CHECKPOINT` |
+| `unified` | One frame plus two earlier motion frames | `VOLLYAI_RALLY_SCAN_ROOT` |
 
-The unified model is supplied by the host and must not be redistributed. Its people are correct at
+The scan worker samples the per-frame predictor at lower frequency. The analysis worker
+processes each cropped video once at source rate. The two workers have independent state.
+Mount the private model directory (including `infer.py` and `weights/`) read-only.
+Missing assets stop startup. The worker never switches perception models on failure.
+
+The legacy unified model is supplied by the host and must not be redistributed. Its people are correct at
 lower scores than the tracker expects, so the provider calibrates them before tracking.
 
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
@@ -115,11 +120,15 @@ once although ranges overlap.
 samples five frames per second, describes player motion, individual actions and the ball, and
 returns reviewable START/END proposals. It never decides winners, contacts or results.
 
-The capability is off by default because its perception code and weights are supplied by the host
-and must not be redistributed. Set `VOLLYAI_RALLY_SCAN_ENABLED=true` when
-`VOLLYAI_RALLY_SCAN_ROOT` contains `config.yml`, `source/`, `perception.pth` and
-`rally_classifier.npz`. The classifier file records the feature recipe it was trained for, and the
-worker refuses any other recipe.
+Enable `VOLLYAI_RALLY_SCAN_ENABLED=true` on a host with `VOLLYAI_PERFRAME_ROOT`.
+The scanner groups visible ball flights and touch cues. Camera cuts and gaps break the sequence.
+It does not need a separate perception checkpoint or boundary classifier. Confidence describes
+visible ball detections, not the accuracy of a proposed boundary. Manual boundaries remain authoritative.
+
+An optional host recorder uses `VOLLYAI_MOTION_SPOOL` and a read-only
+`/opt/volley-motion/adapter.py` to retain synchronized visualization data during the same pass.
+Only enable it with a matching workflow worker and private shared storage. Keep this setting
+unset on other hosts. Normal analysis and ReID use the standard provider artifacts.
 
 ## Repository layout
 

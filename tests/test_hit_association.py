@@ -227,3 +227,34 @@ def test_at_the_net_the_team_that_has_the_ball_decides(side: CourtSide, hitter: 
 
     assert result.player is not None
     assert result.player.track_id == hitter
+
+
+def test_the_block_waits_for_the_attack() -> None:
+    """Its hands are nearer to the ball, but only an attack can be blocked."""
+    blocker, hitter = player(10, 1), player(10, 2)
+    actions = {
+        (frame, track): ActionObservation(frame, track, label, 0.9)
+        for frame in range(1, 30)
+        for track, label in ((1, "blocking"), (2, "spiking"))
+    }
+    poses = {10: (pose(10, 1, wrist=(0.50, 0.44)), pose(10, 2, wrist=(0.40, 0.44)))}
+
+    def hit(*, after_attack: bool) -> int | None:
+        found = associate_hit(
+            anchor_frame=10,
+            previous_anchor_frame=0,
+            next_anchor_frame=30,
+            is_terminal=False,
+            balls={frame: BallObservation(frame, (0.50, 0.45), 0.95) for frame in range(1, 30)},
+            players={10: (blocker, hitter)},
+            actions=actions,
+            poses=poses,
+            frame_width=1920,
+            frame_height=1080,
+            action_search_radius=6,
+            after_attack=after_attack,
+        )
+        return None if found.player is None else found.player.track_id
+
+    assert hit(after_attack=False) == 2
+    assert hit(after_attack=True) == 1

@@ -9,8 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app/src"
 
+# Triton compiles the CUDA tracking launcher at runtime.
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ffmpeg libglib2.0-0 \
+    && apt-get install --yes --no-install-recommends ffmpeg libglib2.0-0 gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=uv /uv /uvx /bin/

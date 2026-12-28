@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.6.0+unified-mono-v12"
+    provider_build_id: str = "volleyball-analysis-engine/2.7.0+perframe-mono-dev"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     # "all" starts one process for the rally analysis and one for everything beside it, because
@@ -34,7 +34,10 @@ class Settings(BaseSettings):
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)
     # "multitask" is the previous model; nothing uses it unless it is asked for.
-    analysis_model: Literal["multitask", "unified"] = "unified"
+    analysis_model: Literal["multitask", "unified", "perframe"] = "perframe"
+    motion_spool: Path | None = None
+    perframe_root: Path = Path(".models/perframe")
+    perframe_batch_size: int = Field(default=14, ge=1, le=64)
     # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
     unified_batch_size: int = Field(default=8, ge=1, le=64)
     multitask_sdk_root: Path = Path("src")

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
 from math import hypot, inf
 from pathlib import Path
 from threading import Lock
+from time import perf_counter
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -26,7 +27,9 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
-from .association import HitAssociation, associate_hit
+from .association import HitAssociation, associate_hit, with_known_hitter
+from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
+from .attack_reader import AttackReader
 from .ball_flight import detect_flight_contacts
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
@@ -38,12 +41,15 @@ from .hit_type import (
     first_touch_in_play,
     is_serve,
     is_touch,
+    likely_touch,
     measure_ball_motion,
     next_side,
+    no_attack,
     refine_hit_type,
 )
 from .inference import InferenceResult, ObservationProvider
 from .jersey_numbers import JerseyNumber, JerseyNumberFinder
+from .launch_speed import Place, launch_speed
 from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
 from .opening import ball_from_other_end, is_at_end_line
 from .records import (
@@ -55,6 +61,7 @@ from .records import (
     PersonPoseObservation,
     PlayerObservation,
 )
+from .touch_finder import TouchFinder, phase_changes
 
 ProgressReporter = Callable[[float, str], None]
 COURT_SIDE_DEADBAND = 0.04
@@ -100,6 +107,7 @@ def resolve_track_court_sides(frames: list[FrameObservation]) -> dict[int, str]:
 
 
 BALL_ACTIONS = {
+    "serving": "serving",
     "setting": "setting",
     "digging": "digging",
     "spiking": "spiking",
@@ -145,6 +153,38 @@ class AnalysisProviderWorkResult:
 class _AnalysisExecution:
     bundle: AnalysisDataBundle
     evidence: AnalysisEvidenceArtifacts | None
+
+
+# Where a serve or an attack is hit, and how well the floor under the players tells it.
+HAND_HEIGHT_M = 2.75
+HITTER_SIGMA = (0.6, 0.6, 0.35)
+RECEIVER_SIGMA = (1.0, 1.0, 0.7)
+
+
+def _hit_of(event: Mapping[str, Any]) -> tuple[str | None, tuple[float, float] | None]:
+    """Return what a touch was and where on the court the player stood (along, across)."""
+    actors = cast("list[dict[str, Any]]", event["actors"])
+    if not actors:
+        return None, None
+    action = cast("dict[str, Any] | None", actors[0].get("action"))
+    place = cast("dict[str, float] | None", actors[0].get("court_pos"))
+    return (
+        None if action is None else str(action["label"]),
+        None if place is None else (place["x"], place["y"]),
+    )
+
+
+SERVE_APART_S = 0.25
+
+
+def _only(
+    players: dict[int, tuple[PlayerObservation, ...]], track: int
+) -> dict[int, tuple[PlayerObservation, ...]]:
+    """Leave one player on the court, who is known to have played the ball."""
+    return {
+        frame: tuple(item for item in items if item.track_id == track)
+        for frame, items in players.items()
+    }
 
 
 class AnalysisPipeline:
@@ -226,12 +266,15 @@ class AnalysisPipeline:
     ) -> _AnalysisExecution:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
+        queued = perf_counter()
         with self._watching:
+            start = perf_counter()
             inferred = (
                 self.provider.infer(clip_path, job, reporter)
                 if court is None
                 else self.provider.infer(clip_path, job, reporter, court=court)
             )
+        model_end = perf_counter()
         source_last_frame = inferred.frame_count - 1
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
@@ -239,22 +282,29 @@ class AnalysisPipeline:
             raise ValueError(msg)
 
         reporter(0.72, "court_projection")
-        source_players, airborne = grounded_players(inferred.players, fps=inferred.fps)
+        has_ground = inferred.metadata.get("ground_source") in {"perframe", "marked"}
+        source_players, airborne = (
+            (inferred.players, set[tuple[int, int]]())
+            if has_ground
+            else grounded_players(inferred.players, fps=inferred.fps)
+        )
         frames, homographies = self._project_frames(
             source_players,
             inferred.courts,
+            preserve_ground=has_ground and court is None,
             source_last_frame=source_last_frame,
             destination_frames=destination_frames,
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
-        frames = settle_court_positions(
-            frames,
-            {
-                (self._map_frame(frame, source_last_frame, destination_frames), track_id)
-                for frame, track_id in airborne
-            },
-        )
+        if not has_ground:
+            frames = settle_court_positions(
+                frames,
+                {
+                    (self._map_frame(frame, source_last_frame, destination_frames), track_id)
+                    for frame, track_id in airborne
+                },
+            )
         balls = self._map_balls(inferred.balls, source_last_frame, destination_frames)
         actions = self._map_actions(inferred.actions, source_last_frame, destination_frames)
         poses = self._map_poses(inferred.poses, source_last_frame, destination_frames)
@@ -269,13 +319,37 @@ class AnalysisPipeline:
             homographies,
             actions=actions,
             poses=poses,
+            phases={
+                self._map_frame(frame, source_last_frame, destination_frames): phase
+                for frame, phase in inferred.ball_phases.items()
+            },
+            groups={
+                self._map_frame(frame, source_last_frame, destination_frames): activity.label
+                for frame, activity in inferred.group_activities.items()
+            },
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
-        reporter(0.85, "ball_3d")
+        reporter(0.84, "jersey_numbers")
+        wait_for_lift = perf_counter()
         with self._lifting:
+            read_start = perf_counter()
             numbers = self._read_numbers(clip_path, inferred)
+            reporter(0.85, "ball_3d")
+            lift_start = perf_counter()
             flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
+        LOGGER.info(
+            "analysis job=%s model=%s model_queue_s=%.3f perception_s=%.3f "
+            "projection_contacts_s=%.3f lift_queue_s=%.3f jersey_s=%.3f mono_s=%.3f",
+            job.ai_job_id,
+            self.model_name,
+            start - queued,
+            model_end - start,
+            wait_for_lift - model_end,
+            read_start - wait_for_lift,
+            lift_start - read_start,
+            perf_counter() - lift_start,
+        )
         if not job.key_points:
             self._complete_opening(
                 job,
@@ -293,6 +367,12 @@ class AnalysisPipeline:
             self._add_flight(
                 events,
                 flight,
+                lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
+            )
+            self._add_launches(
+                events,
+                flight,
+                inferred,
                 lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
             )
         tracks = self._build_tracks(frames)
@@ -452,6 +532,7 @@ class AnalysisPipeline:
         destination_frames: int,
         frame_width: int,
         frame_height: int,
+        preserve_ground: bool = False,
     ) -> tuple[list[FrameObservation], dict[int, NDArray[np.float64]]]:
         mapped: dict[int, FrameObservation] = {}
         homographies: dict[int, NDArray[np.float64]] = {}
@@ -481,7 +562,7 @@ class AnalysisPipeline:
                     frame_foot_pos=player.frame_foot_pos,
                     court_pos=(
                         player.court_pos
-                        if homography is None
+                        if homography is None or (preserve_ground and player.court_pos is not None)
                         else project_normalized_frame_point(
                             player.frame_foot_pos,
                             homography,
@@ -581,7 +662,7 @@ class AnalysisPipeline:
             max(0, round(frame * (destination_frames - 1) / source_last_frame)),
         )
 
-    def _build_events(
+    def _build_events(  # noqa: PLR0915
         self,
         job: AIJobRequest,
         balls: dict[int, BallObservation],
@@ -590,6 +671,8 @@ class AnalysisPipeline:
         *,
         actions: dict[tuple[int, int], ActionObservation],
         poses: dict[int, tuple[PersonPoseObservation, ...]],
+        phases: Mapping[int, str] | None = None,
+        groups: Mapping[int, str] | None = None,
         frame_width: int,
         frame_height: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -617,6 +700,11 @@ class AnalysisPipeline:
             for point in job.key_points
         ]
         first_anchor, last_anchor = self._rally_span(job)
+        finder = (
+            TouchFinder(balls, poses, actions, fps=fps, aspect_ratio=frame_width / frame_height)
+            if phases
+            else None
+        )
         proposal_specs = (
             []
             if human_specs
@@ -627,6 +715,8 @@ class AnalysisPipeline:
                 last_anchor,
                 fps=fps,
                 aspect_ratio=frame_width / frame_height,
+                finder=finder,
+                changes=phase_changes(phases or {}, total_frames, fps),
             )
         )
         human_anchors = sorted(spec.anchor for spec in human_specs)
@@ -674,7 +764,7 @@ class AnalysisPipeline:
             plays_ball = action is not None and action.label in BALL_ACTIONS
             validated = (
                 actor is not None
-                and (plays_ball or not actions)
+                and (plays_ball or not actions or finder is not None)
                 and is_touch(motion_at(spec.anchor, association), association.hand_distance)
             )
             if validated and association.player is not None:
@@ -708,6 +798,23 @@ class AnalysisPipeline:
         if not human_specs:
             touches = [(spec.anchor / fps, toucher[spec.key_point_id]) for spec in specs]
             specs = specs[first_touch_in_play(touches) :]
+        reader = (
+            AttackReader(
+                balls=balls,
+                players=players,
+                poses=poses,
+                actions=actions,
+                phases=phases,
+                groups=groups or {},
+                fps=fps,
+                aspect_ratio=frame_width / frame_height,
+            )
+            if phases
+            else None
+        )
+        if reader is not None and not human_specs:
+            specs = self._with_serve(job, reader, specs, first_anchor, fps=fps)
+        attacks = [] if reader is None else reader.read([spec.anchor for spec in specs])
         served_at: int | None = None
         expected_side: CourtSide = "unknown"
         current_label: str | None = None
@@ -715,20 +822,35 @@ class AnalysisPipeline:
             anchor = spec.anchor
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
             next_anchor = specs[index + 1].anchor if index + 1 < len(specs) else total_frames
+            opens_rally = index == 0 and bool(job.boundaries)
+            attack = bool(index and attacks and attacks[index].chance > ATTACK_THRESHOLD)
+            server = reader.server(anchor) if reader is not None and opens_rally else None
+            hitter = attacks[index].attacker if attack else server
             association = associate_hit(
                 anchor_frame=anchor,
                 previous_anchor_frame=previous_anchor,
                 next_anchor_frame=next_anchor,
                 is_terminal=spec.is_terminal,
                 balls=balls,
-                players=players,
+                players=players if hitter is None else _only(players, hitter),
                 actions=actions,
                 poses=poses,
                 frame_width=frame_width,
                 frame_height=frame_height,
                 action_search_radius=action_search_radius,
                 expected_side=expected_side,
+                after_attack=current_label in {"spiking", "blocking"},
             )
+            if hitter is not None:
+                association = with_known_hitter(
+                    association,
+                    track=hitter,
+                    anchor_frame=anchor,
+                    balls=balls,
+                    players=players,
+                    radius=hit_type_radius * 2,
+                )
+            played_from = expected_side
             expected_side, previous_label, current_label = "unknown", current_label, None
             actor = self._actor(
                 association.player, association.observation_frame, association.confidence
@@ -754,11 +876,16 @@ class AnalysisPipeline:
                         action.label,
                         motion_at(anchor, association),
                         association,
-                        opens_rally=index == 0 and bool(job.boundaries),
+                        opens_rally=opens_rally,
+                        serves=server is not None,
+                        attack=attack if attacks else None,
                         receives_serve=served_at is not None
                         and index == 1
                         and anchor - served_at <= RECEPTION_SECONDS * fps,
                         follows_set=previous_label == "setting",
+                        previous=previous_label,
+                        same_side=played_from != "unknown"
+                        and association.player.court_side == played_from,
                     )
                     if label == "serving":
                         served_at = anchor
@@ -829,6 +956,30 @@ class AnalysisPipeline:
         return events, contact_suggestions
 
     @staticmethod
+    def _with_serve(
+        job: AIJobRequest,
+        reader: AttackReader,
+        specs: Sequence[_EventSpec],
+        start: int,
+        *,
+        fps: float,
+    ) -> list[_EventSpec]:
+        """Add the serve when the hands of the server were too far from the ball to be seen."""
+        if not specs:
+            return []
+        frame = reader.serve_before(start, specs[0].anchor - round(SERVE_APART_S * fps))
+        if frame is None:
+            return list(specs)
+        name = f"volleyball-contact:{job.rally_submission_id}:{frame}:serve:v1"
+        serve = replace(
+            specs[0],
+            anchor=frame,
+            key_point_id=str(uuid5(NAMESPACE_URL, name)),
+            detection={"method": "ball_state_serve_v1"},
+        )
+        return [serve, *specs]
+
+    @staticmethod
     def _rally_span(job: AIJobRequest) -> tuple[int, int]:
         """First and last frame of the rally, from its marks or else from its contacts."""
         marks = job.boundaries or job.key_points
@@ -846,8 +997,23 @@ class AnalysisPipeline:
         *,
         fps: float,
         aspect_ratio: float,
+        finder: TouchFinder | None = None,
+        changes: Sequence[tuple[int, str, str]] = (),
     ) -> list[_EventSpec]:
         """Turn every break of the ball's flight into a contact that still needs a hitter."""
+        proposals = detect_flight_contacts(
+            balls,
+            start_frame=first_anchor,
+            end_frame=last_anchor,
+            fps=fps,
+            aspect_ratio=aspect_ratio,
+        )
+        method = "piecewise_ball_flight_v3"
+        if finder is not None:
+            method = "flight_state_and_hands_v1"
+            proposals = finder.find(
+                proposals, [item for item in changes if first_anchor < item[0] < last_anchor]
+            )
         return [
             _EventSpec(
                 anchor=proposal.frame_index,
@@ -864,7 +1030,7 @@ class AnalysisPipeline:
                 detection_confidence=proposal.confidence,
                 point=None,
                 detection={
-                    "method": "piecewise_ball_flight_v3",
+                    "method": method,
                     "direction_change": proposal.direction_change,
                     "acceleration": proposal.acceleration,
                     "speed_ratio": proposal.speed_ratio,
@@ -872,13 +1038,7 @@ class AnalysisPipeline:
                     "prediction_error": proposal.prediction_error,
                 },
             )
-            for proposal in detect_flight_contacts(
-                balls,
-                start_frame=first_anchor,
-                end_frame=last_anchor,
-                fps=fps,
-                aspect_ratio=aspect_ratio,
-            )
+            for proposal in proposals
         ]
 
     @staticmethod
@@ -910,19 +1070,31 @@ class AnalysisPipeline:
         opens_rally: bool,
         receives_serve: bool,
         follows_set: bool,
+        previous: str | None = None,
+        same_side: bool = False,
+        serves: bool = False,
+        attack: bool | None = None,
     ) -> str:
         """Combine the hitter's action with the ball and the place in the rally."""
+        if serves:
+            return "serving"
+        if attack:
+            return "spiking"
         court = None if association.player is None else association.player.court_pos
         if opens_rally and is_serve(motion, None if court is None else court[0]):
             return "serving"
-        return refine_hit_type(
-            model_label,
+        label = refine_hit_type(
+            model_label
+            if model_label in BALL_ACTIONS
+            else likely_touch(previous, same_side=same_side),
             motion,
+            receives_serve=receives_serve
             # A rally that opens inside the court opens with the reception of an unseen serve.
-            receives_serve=receives_serve or opens_rally,
+            or (opens_rally and model_label not in {"spiking", "blocking"}),
             follows_set=follows_set,
             hand_distance=association.hand_distance,
         )
+        return label if attack is None else no_attack(label, motion, previous=previous)
 
     @staticmethod
     def contact_action(
@@ -1164,6 +1336,64 @@ class AnalysisPipeline:
             "quality_flags": ["serve_from_ball_3d"],
             "extensions": {"detection": {"method": "ball_3d_serve"}},
         }
+
+    @staticmethod
+    def _add_launches(
+        events: list[dict[str, Any]],
+        flight: BallFlight,
+        inferred: InferenceResult,
+        source_frame: Callable[[int], int],
+    ) -> None:
+        """Measure serves and attacks on the film: the smooth 3D path is too slow for them."""
+        balls = {
+            frame: (
+                ball.frame_pos[0] * inferred.frame_width,
+                ball.frame_pos[1] * inferred.frame_height,
+            )
+            for frame, ball in inferred.balls.items()
+        }
+        for index, event in enumerate(events):
+            label, place = _hit_of(event)
+            if label not in {"serving", "spiking"}:
+                continue
+            extensions = cast("dict[str, Any]", event["extensions"])
+            detection = cast("dict[str, Any]", extensions.get("detection") or {})
+            measured = cast("dict[str, Any] | None", detection.get("ball_3d"))
+            anchor = source_frame(int(event["anchor_frame_index"]))
+            shot = flight.camera_at(anchor)
+            if measured is None or place is None or shot is None:
+                continue
+            after = events[index + 1] if index + 1 < len(events) else None
+            stop, end = shot[1] - 1, None
+            if after is not None:
+                touched = source_frame(int(after["anchor_frame_index"]))
+                stop = min(stop, touched - 1)
+                following, there = _hit_of(after)
+                if there is not None and touched < shot[1] and following != "blocking":
+                    height = 0.9 if following == "digging" else 2.0
+                    end = (touched, Place((there[1] * 9, there[0] * 18, height), RECEIVER_SIGMA))
+            launch = launch_speed(
+                shot[2],
+                balls,
+                anchor,
+                fps=inferred.fps,
+                start=Place((place[1] * 9, place[0] * 18, HAND_HEIGHT_M), HITTER_SIGMA),
+                end=end,
+                until=stop,
+            )
+            measured["speed_method"] = "sight_lines_v1"
+            if launch is not None:
+                measured["speed_after_mps"] = round(launch.speed_mps, 1)
+                measured["speed_path"] = [
+                    [
+                        round((launch.frames[step] - anchor) / inferred.fps, 3),
+                        *(round(value, 2) for value in (along, across, max(height, 0.0))),
+                    ]
+                    for step, (across, along, height) in enumerate(launch.path)
+                ]
+            elif label == "spiking":
+                # Too short before the block: no figure is better than the smoothed one.
+                measured["speed_after_mps"] = None
 
     @staticmethod
     def _add_flight(

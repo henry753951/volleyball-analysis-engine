@@ -34,10 +34,10 @@ mkdir -p "$DIR/engine" "$DIR/models"
 curl -fsSL "https://github.com/henry753951/volleyball-analysis-engine/archive/refs/heads/$BRANCH.tar.gz" |
   tar -xz --strip-components=1 -C "$DIR/engine"
 
-MODELS=(rally_scan mono selective-mask-propagation)
+MODELS=(perframe mono selective-mask-propagation)
 if [[ -n "$MODELS_FROM" ]]; then
   say '複製模型'
-  skip=(--exclude=rally_scan/training --exclude=rally_scan/evaluation)
+  skip=(--exclude=perframe/validation --exclude=perframe/zip)
   if [[ "$MODELS_FROM" == *:* ]]; then
     ssh "${MODELS_FROM%%:*}" "tar -C '${MODELS_FROM#*:}' ${skip[*]} -cf - ${MODELS[*]}" </dev/null |
       tar -x -C "$DIR/models"
@@ -58,8 +58,9 @@ VOLLYAI_TOKEN=$TOKEN
 VOLLYAI_INSTANCE_ID=$NAME-gpu$GPU
 VOLLYAI_GPU_ID=$GPU
 VOLLYAI_MODELS_HOST_ROOT=$DIR/models
-VOLLYAI_PROVIDER_BUILD_ID=volleyball-analysis-engine/$(sed -n 's/^version = "\(.*\)"/\1/p' "$DIR/engine/pyproject.toml" | head -1)+unified-mono-v12
-VOLLYAI_ANALYSIS_MODEL=unified
+VOLLYAI_PROVIDER_BUILD_ID=volleyball-analysis-engine/$(sed -n 's/^version = "\(.*\)"/\1/p' "$DIR/engine/pyproject.toml" | head -1)+perframe-mono-dev
+VOLLYAI_ANALYSIS_MODEL=perframe
+VOLLYAI_PERFRAME_ROOT=/models/perframe
 VOLLYAI_LOCAL_TRACKER=model
 VOLLYAI_RALLY_SCAN_ENABLED=true
 VOLLYAI_MONO_ENABLED=true
@@ -67,7 +68,7 @@ VOLLYAI_MONO_ROOT=/models/mono
 VOLLYAI_REID_FEATURE_ENABLED=false
 VOLLYAI_REID_ASSOCIATION_ENABLED=false
 VOLLYAI_DETECTOR_THRESHOLD=0.4
-OMP_NUM_THREADS=4
+OMP_NUM_THREADS=1
 ENV
 
 say '建立並啟動（第一次約需十幾分鐘）'

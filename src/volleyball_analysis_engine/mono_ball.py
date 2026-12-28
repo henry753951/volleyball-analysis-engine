@@ -17,6 +17,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -78,20 +79,36 @@ class BallFlight:
     positions: dict[int, tuple[float, float, float]]
     fps: float
     metadata: dict[str, Any] = field(default_factory=dict[str, Any])
+    cameras: tuple[tuple[int, int, ShotCamera], ...] = ()
+    """First frame, end and camera of every shot; its frames count from the start of the clip."""
+
+    def camera_at(self, frame: int) -> tuple[int, int, ShotCamera] | None:
+        """Return the shot a frame belongs to."""
+        return next((shot for shot in self.cameras if shot[0] <= frame < shot[1]), None)
+
+    def _same_shot(self, frame: int, candidate: int) -> bool:
+        return not any(
+            min(frame, candidate) < cut <= max(frame, candidate)
+            for cut in self.metadata.get("shot_starts", ())
+        )
 
     def near(self, frame: int, *, seconds: float = 0.05) -> tuple[float, float, float] | None:
         """Position at a frame, or at the closest one within a short time."""
         reach = max(1, round(seconds * self.fps))
         for step in range(reach + 1):
             for candidate in (frame - step, frame + step):
-                if candidate in self.positions:
+                if candidate in self.positions and self._same_shot(frame, candidate):
                     return self.positions[candidate]
         return None
 
     def speed_after(self, frame: int) -> float | None:
         """Speed in metres per second just after a contact."""
         last = frame + max(2, round(SPEED_SECONDS * self.fps))
-        frames = [item for item in range(frame + 1, last + 1) if item in self.positions]
+        frames = [
+            item
+            for item in range(frame + 1, last + 1)
+            if item in self.positions and self._same_shot(frame, item)
+        ]
         if len(frames) < max(2, (last - frame) // 2):
             return None
         points = np.asarray([self.positions[item] for item in frames], np.float64)
@@ -290,7 +307,35 @@ class MonoBall:
         self, clip_path: Path, inferred: InferenceResult, hits: Sequence[Hit]
     ) -> BallFlight | None:
         """Return the 3D ball of a clip, or nothing when the camera is not known well enough."""
-        clip = self._read(clip_path, inferred)
+        starts = inferred.metadata.get("shot_starts", [0])
+        if len(starts) == 1:
+            return self._lift_shot(clip_path, inferred, hits, 0, inferred.frame_count)
+        # Refit the camera and restart temporal features on each side of a broadcast cut.
+        positions: dict[int, tuple[float, float, float]] = {}
+        shots: list[dict[str, Any]] = []
+        cameras: list[tuple[int, int, ShotCamera]] = []
+        for start, stop in pairwise([*starts, inferred.frame_count]):
+            local = [
+                Hit(hit.frame - start, hit.court_pos) for hit in hits if start <= hit.frame < stop
+            ]
+            flight = self._lift_shot(clip_path, inferred, local, start, stop)
+            if flight is not None:
+                positions.update({start + i: point for i, point in flight.positions.items()})
+                cameras.extend(flight.cameras)
+                shots.append({"start": start, "stop": stop, **flight.metadata})
+        if not positions:
+            return None
+        return BallFlight(
+            positions,
+            inferred.fps,
+            {"model": f"mono-{PROFILE}", "shot_starts": starts, "shots": shots},
+            tuple(cameras),
+        )
+
+    def _lift_shot(
+        self, clip_path: Path, inferred: InferenceResult, hits: Sequence[Hit], start: int, stop: int
+    ) -> BallFlight | None:
+        clip = self._read(clip_path, inferred, start=start, stop=stop)
         if clip is None:
             return None
         profile = find_profile(self._profiles, clip.shot.center)
@@ -309,7 +354,7 @@ class MonoBall:
                 np.asarray(final["xyz"], np.float64),
                 np.asarray(final["exists"]) > SHOWN,
                 inferred.fps,
-                inferred.frame_count,
+                stop - start,
             ),
             inferred.fps,
             {
@@ -321,6 +366,7 @@ class MonoBall:
                 "scale_contacts": len(evidence.contacts),
                 "scale_flights": len(evidence.flights),
             },
+            ((start, stop, clip.shot),),
         )
 
     def _learn(self, evidence: CameraEvidence) -> None:
@@ -372,14 +418,17 @@ class MonoBall:
             "flights": len(flights),
         }
 
-    def _read(self, clip_path: Path, inferred: InferenceResult) -> _Clip | None:
+    def _read(
+        self, clip_path: Path, inferred: InferenceResult, *, start: int = 0, stop: int | None = None
+    ) -> _Clip | None:
+        stop = inferred.frame_count if stop is None else stop
         step = max(1, round(inferred.fps / MODEL_RATE_HZ))
         pace = MODEL_RATE_HZ * step / inferred.fps
         if abs(pace - 1) > PACE_TOLERANCE:
             # Mono reads speed from evenly spaced frames; 25 or 50 fps footage would look slow.
             return None
         shot = solve_shot_camera(
-            inferred.courts,
+            {i: court for i, court in inferred.courts.items() if start <= i < stop},
             width=inferred.frame_width,
             height=inferred.frame_height,
             fps=inferred.fps,
@@ -389,7 +438,7 @@ class MonoBall:
         self.prepare()
         solved = set(shot.frames.tolist())
         balls = {frame: ball for frame, ball in inferred.balls.items() if frame in solved}
-        frames = list(range(0, inferred.frame_count, step))
+        frames = list(range(start, stop, step))
         reference = self._reference(shot, inferred.frame_width, inferred.frame_height)
         tokens = self._tokens(clip_path, frames, balls, shot, reference)
         if not any(item["valid"][0] for item in tokens):
@@ -441,7 +490,11 @@ class MonoBall:
         wanted = set(frames)
         previous: Image | None = None
         try:
-            for frame in range(frames[-1] + 1):
+            # Use decoder frame numbers, not an approximate timestamp seek.
+            for _ in range(frames[0]):
+                if not capture.grab():
+                    return []
+            for frame in range(frames[0], frames[-1] + 1):
                 success, read = capture.read()
                 if not success:
                     break

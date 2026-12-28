@@ -43,6 +43,10 @@ def normalize_frame_bbox(
     return left, top, right, bottom
 
 
+def _empty_phases() -> dict[int, str]:
+    return {}
+
+
 def _empty_metadata() -> dict[str, Any]:
     return {}
 
@@ -72,6 +76,8 @@ class InferenceResult:
         default_factory=_empty_group_activities
     )
     metadata: dict[str, Any] = field(default_factory=_empty_metadata)
+    ball_phases: dict[int, str] = field(default_factory=_empty_phases)
+    """What the ball is doing: `serve`, `receive`, `set`, `spike`, `block` or `dead`."""
 
 
 class ObservationProvider(Protocol):

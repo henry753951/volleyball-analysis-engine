@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 from volleyball_monitoring_ai import (
     AIJobRequest,
@@ -155,8 +156,16 @@ class FakeOsnet:
         return values / np.linalg.norm(values, axis=1, keepdims=True)
 
 
+@pytest.mark.parametrize(
+    ("missing", "omit_pose"),
+    [((), False), ((2,), False), ((1, 2), False), ((2,), True)],
+    ids=["complete", "one-tiny-crop", "all-tiny-crops", "no-pose-record"],
+)
 def test_feature_job_reuses_saved_pose_and_emits_traceable_multimodal_evidence(
     tmp_path: Path,
+    missing: tuple[int, ...],
+    *,
+    omit_pose: bool,
 ) -> None:
     job = _job()
     clip_path = tmp_path / "clip.avi"
@@ -168,10 +177,15 @@ def test_feature_job_reuses_saved_pose_and_emits_traceable_multimodal_evidence(
     for frame_index in range(4):
         players: list[dict[str, Any]] = []
         observations: list[PersonPoseObservation] = []
-        for track_id, side, bbox in (
+        for track_id, side, original_box in (
             (1, "left", (0.20, 0.10, 0.45, 0.90)),
             (2, "right", (0.55, 0.10, 0.80, 0.90)),
         ):
+            bbox = original_box
+            if track_id in missing and not omit_pose:
+                # The detector saw the player, but even with padding a 2 px box
+                # cannot supply an appearance crop.
+                bbox = (bbox[0], bbox[1], bbox[0] + 0.02, bbox[1] + 0.02)
             players.append(
                 {
                     "track_id": track_id,
@@ -181,6 +195,8 @@ def test_feature_job_reuses_saved_pose_and_emits_traceable_multimodal_evidence(
                     "confidence": 0.9,
                 }
             )
+            if omit_pose and track_id in missing:
+                continue
             observations.append(
                 PersonPoseObservation(
                     frame_index=frame_index,
@@ -335,13 +351,30 @@ def test_feature_job_reuses_saved_pose_and_emits_traceable_multimodal_evidence(
         min_gap=1,
     )
 
-    assert result.result.status == "READY"
-    assert len(result.result.tracklets) == 2
-    assert all(
-        {vector.modality for vector in tracklet.vectors} == {"DINO", "OSNET", "KPR_PROMPT"}
-        for tracklet in result.result.tracklets
-    )
-    assert all(len(tracklet.cannot_link_tracklet_ids) == 1 for tracklet in result.result.tracklets)
+    assert result.result.status == ("PARTIAL" if missing else "READY")
+    tracks = {t.canonical_track_id: t for t in result.result.tracklets}
+    assert set(tracks) == {1, 2}
+    modalities = {"DINO", "OSNET", "KPR_PROMPT"}
+    assert {
+        (item.tracklet_id, item.modality, item.reason_code)
+        for item in result.result.unavailable_evidence
+    } == {
+        (tracks[tid].tracklet_id, modality, "NO_USABLE_CROPS")
+        for tid in missing
+        for modality in modalities
+    }
+    assert len(result.result.unavailable_evidence) == len(missing) * len(modalities)
+    descriptor = result.artifacts[1].read_bytes()
+    assert len(descriptor) == (2 - len(missing)) * (384 + 512 + 4096) * 4
+    for tid, track in tracks.items():
+        assert track.cannot_link_tracklet_ids == (
+            [] if omit_pose else [tracks[3 - tid].tracklet_id]
+        )
+        if tid in missing:
+            assert track.vectors == []
+        else:
+            assert {v.modality for v in track.vectors} == modalities
+            assert all(len(v.source_frame_indices) == 2 for v in track.vectors)
 
 
 def test_reid_feature_capability_is_only_advertised_after_explicit_enablement() -> None:

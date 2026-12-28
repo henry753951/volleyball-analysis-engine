@@ -129,6 +129,15 @@ def next_side(side: CourtSide, label: str) -> CourtSide:
     return "right" if side == "left" else "left"
 
 
+def likely_touch(previous: str | None, *, same_side: bool) -> str:
+    """Name a touch of somebody who only seems to walk or stand by its place in the rally."""
+    if previous == "setting" and same_side:
+        return "spiking"
+    if previous == "digging" and same_side:
+        return "setting"
+    return "digging"
+
+
 def refine_hit_type(
     label: str,
     motion: BallMotion | None,
@@ -138,6 +147,10 @@ def refine_hit_type(
     hand_distance: float | None = None,
 ) -> str:
     """Return the hit type supported by both the body and the ball."""
+    if receives_serve:
+        # A serve may be neither blocked nor attacked, and the first touch after it is a reception,
+        # also when it is played overhead.
+        return "digging"
     if motion is None or motion.outgoing is None:
         return label
     speed = hypot(*motion.outgoing)
@@ -156,9 +169,6 @@ def refine_hit_type(
         and rise <= THIRD_TOUCH_MAXIMUM_RISE
     ):
         return "spiking"
-    if receives_serve:
-        # The first touch after the serve is a reception, also when it is played overhead.
-        return "digging" if label == "setting" else label
     # An overhead touch that sends a slow ball up again is a set.
     on_fingers = hand_distance is not None and hand_distance <= FINGER_DISTANCE
     if (
@@ -170,3 +180,13 @@ def refine_hit_type(
     ):
         return "setting"
     return label
+
+
+def no_attack(label: str, motion: BallMotion | None, *, previous: str | None) -> str:
+    """Name a touch that the whole rally says is no attack, although it looks like one."""
+    if label == "blocking" and previous in {"spiking", "blocking"}:
+        return label
+    if label not in {"spiking", "blocking"}:
+        return label
+    overhead = motion is not None and motion.reach <= FINGER_REACH
+    return "setting" if overhead and previous != "serving" else "digging"

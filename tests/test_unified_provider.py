@@ -124,7 +124,7 @@ def test_unreadable_clip_fails_instead_of_returning_no_frames(tmp_path: Path) ->
 
 
 def test_unified_model_is_selected_by_configuration() -> None:
-    pipeline = build_pipeline(Settings(mono_enabled=False))
+    pipeline = build_pipeline(Settings(analysis_model="unified", mono_enabled=False))
 
     assert isinstance(pipeline.provider, UnifiedObservationProvider)
     assert pipeline.provider.local_tracker == "model"

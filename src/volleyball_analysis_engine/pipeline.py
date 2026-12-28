@@ -1477,7 +1477,8 @@ class AnalysisPipeline:
         if not events:
             return
         last = source_frame(int(events[-1]["anchor_frame_index"]))
-        detection = cast("dict[str, Any]", events[-1]["extensions"]).get("detection") or {}
+        extensions = cast("dict[str, Any]", events[-1]["extensions"])
+        detection = cast("dict[str, Any]", extensions.get("detection") or {})
         floor = flight.lands_after(last)
         if floor is not None and "ball_3d" in detection:
             along, across, _ = flight.positions[floor]

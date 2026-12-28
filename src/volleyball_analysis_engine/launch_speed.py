@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -101,16 +102,15 @@ def _solve(
                 last[3 + axis] = end[0] / end[1].sigma[axis]
                 rows.append(last)
                 values.append((end[1].point[axis] - bent[-1][axis]) / end[1].sigma[axis])
-        answer: Array = np.asarray(
-            np.linalg.lstsq(np.asarray(rows), np.asarray(values), rcond=None)[0], np.float64
-        )
+        solved: Any = np.linalg.lstsq(np.asarray(rows), np.asarray(values), rcond=None)
+        answer = cast("Array", solved[0])
         place, velocity = answer[:3], answer[3:]
         if float(np.linalg.norm(velocity)) > FASTEST_MPS * 1.5:
             return None
     misses: list[float] = []
     ways = _flight(velocity, times)
     for (_, first, second, focal), way in zip(sights, ways, strict=True):
-        seen = place + way - center
+        seen = place + cast("Array", way) - center
         depth = float(np.linalg.norm(seen))
         aside = float(first @ seen) ** 2 + float(second @ seen) ** 2
         misses.append(aside * (focal / depth) ** 2)

@@ -49,6 +49,7 @@ from .hit_type import (
 )
 from .inference import InferenceResult, ObservationProvider
 from .jersey_numbers import JerseyNumber, JerseyNumberFinder
+from .launch_speed import Place, launch_speed
 from .mono_ball import BallFlight, Hit, MonoBall, nearby_hits
 from .opening import ball_from_other_end, is_at_end_line
 from .records import (
@@ -152,6 +153,25 @@ class AnalysisProviderWorkResult:
 class _AnalysisExecution:
     bundle: AnalysisDataBundle
     evidence: AnalysisEvidenceArtifacts | None
+
+
+# Where a serve or an attack is hit, and how well the floor under the players tells it.
+HAND_HEIGHT_M = 2.75
+HITTER_SIGMA = (0.6, 0.6, 0.35)
+RECEIVER_SIGMA = (1.0, 1.0, 0.7)
+
+
+def _hit_of(event: Mapping[str, Any]) -> tuple[str | None, tuple[float, float] | None]:
+    """Return what a touch was and where on the court the player stood (along, across)."""
+    actors = cast("list[dict[str, Any]]", event["actors"])
+    if not actors:
+        return None, None
+    action = cast("dict[str, Any] | None", actors[0].get("action"))
+    place = cast("dict[str, float] | None", actors[0].get("court_pos"))
+    return (
+        None if action is None else str(action["label"]),
+        None if place is None else (place["x"], place["y"]),
+    )
 
 
 SERVE_APART_S = 0.25
@@ -347,6 +367,12 @@ class AnalysisPipeline:
             self._add_flight(
                 events,
                 flight,
+                lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
+            )
+            self._add_launches(
+                events,
+                flight,
+                inferred,
                 lambda frame: self._map_frame(frame, destination_frames - 1, inferred.frame_count),
             )
         tracks = self._build_tracks(frames)
@@ -1310,6 +1336,64 @@ class AnalysisPipeline:
             "quality_flags": ["serve_from_ball_3d"],
             "extensions": {"detection": {"method": "ball_3d_serve"}},
         }
+
+    @staticmethod
+    def _add_launches(
+        events: list[dict[str, Any]],
+        flight: BallFlight,
+        inferred: InferenceResult,
+        source_frame: Callable[[int], int],
+    ) -> None:
+        """Measure serves and attacks on the film: the smooth 3D path is too slow for them."""
+        balls = {
+            frame: (
+                ball.frame_pos[0] * inferred.frame_width,
+                ball.frame_pos[1] * inferred.frame_height,
+            )
+            for frame, ball in inferred.balls.items()
+        }
+        for index, event in enumerate(events):
+            label, place = _hit_of(event)
+            if label not in {"serving", "spiking"}:
+                continue
+            extensions = cast("dict[str, Any]", event["extensions"])
+            detection = cast("dict[str, Any]", extensions.get("detection") or {})
+            measured = cast("dict[str, Any] | None", detection.get("ball_3d"))
+            anchor = source_frame(int(event["anchor_frame_index"]))
+            shot = flight.camera_at(anchor)
+            if measured is None or place is None or shot is None:
+                continue
+            after = events[index + 1] if index + 1 < len(events) else None
+            stop, end = shot[1] - 1, None
+            if after is not None:
+                touched = source_frame(int(after["anchor_frame_index"]))
+                stop = min(stop, touched - 1)
+                following, there = _hit_of(after)
+                if there is not None and touched < shot[1] and following != "blocking":
+                    height = 0.9 if following == "digging" else 2.0
+                    end = (touched, Place((there[1] * 9, there[0] * 18, height), RECEIVER_SIGMA))
+            launch = launch_speed(
+                shot[2],
+                balls,
+                anchor,
+                fps=inferred.fps,
+                start=Place((place[1] * 9, place[0] * 18, HAND_HEIGHT_M), HITTER_SIGMA),
+                end=end,
+                until=stop,
+            )
+            measured["speed_method"] = "sight_lines_v1"
+            if launch is not None:
+                measured["speed_after_mps"] = round(launch.speed_mps, 1)
+                measured["speed_path"] = [
+                    [
+                        round((launch.frames[step] - anchor) / inferred.fps, 3),
+                        *(round(value, 2) for value in (along, across, max(height, 0.0))),
+                    ]
+                    for step, (across, along, height) in enumerate(launch.path)
+                ]
+            elif label == "spiking":
+                # Too short before the block: no figure is better than the smoothed one.
+                measured["speed_after_mps"] = None
 
     @staticmethod
     def _add_flight(

@@ -79,6 +79,12 @@ class BallFlight:
     positions: dict[int, tuple[float, float, float]]
     fps: float
     metadata: dict[str, Any] = field(default_factory=dict[str, Any])
+    cameras: tuple[tuple[int, int, ShotCamera], ...] = ()
+    """First frame, end and camera of every shot; its frames count from the start of the clip."""
+
+    def camera_at(self, frame: int) -> tuple[int, int, ShotCamera] | None:
+        """Return the shot a frame belongs to."""
+        return next((shot for shot in self.cameras if shot[0] <= frame < shot[1]), None)
 
     def _same_shot(self, frame: int, candidate: int) -> bool:
         return not any(
@@ -307,6 +313,7 @@ class MonoBall:
         # Refit the camera and restart temporal features on each side of a broadcast cut.
         positions: dict[int, tuple[float, float, float]] = {}
         shots: list[dict[str, Any]] = []
+        cameras: list[tuple[int, int, ShotCamera]] = []
         for start, stop in pairwise([*starts, inferred.frame_count]):
             local = [
                 Hit(hit.frame - start, hit.court_pos) for hit in hits if start <= hit.frame < stop
@@ -314,6 +321,7 @@ class MonoBall:
             flight = self._lift_shot(clip_path, inferred, local, start, stop)
             if flight is not None:
                 positions.update({start + i: point for i, point in flight.positions.items()})
+                cameras.extend(flight.cameras)
                 shots.append({"start": start, "stop": stop, **flight.metadata})
         if not positions:
             return None
@@ -321,6 +329,7 @@ class MonoBall:
             positions,
             inferred.fps,
             {"model": f"mono-{PROFILE}", "shot_starts": starts, "shots": shots},
+            tuple(cameras),
         )
 
     def _lift_shot(
@@ -357,6 +366,7 @@ class MonoBall:
                 "scale_contacts": len(evidence.contacts),
                 "scale_flights": len(evidence.flights),
             },
+            ((start, stop, clip.shot),),
         )
 
     def _learn(self, evidence: CameraEvidence) -> None:

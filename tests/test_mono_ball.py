@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from volleyball_analysis_engine import mono_ball
+from volleyball_analysis_engine.inference import InferenceResult
 from volleyball_analysis_engine.mono_ball import (
     EMBEDDING,
     BallFlight,
@@ -108,3 +109,39 @@ def test_a_standing_camera_is_known_after_a_few_clips() -> None:
     assert np.allclose(profile.shift, -1)
     assert mono_ball.find_profile(mono._profiles, np.asarray([4.5, -9.0, 5.0])) is profile  # noqa: SLF001
     assert mono._unknown == []  # noqa: SLF001
+
+
+def test_cuts_reset_camera_and_preserve_absolute_frame_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    model = MonoBall(Path("/unused"), device="cpu")
+    calls: list[tuple[int, int, list[int]]] = []
+
+    def shot(
+        _path: Path, _obs: InferenceResult, hits: list[Hit], start: int, stop: int
+    ) -> BallFlight | None:
+        calls.append((start, stop, [item.frame for item in hits]))
+        if not start:
+            return None
+        return BallFlight({0: (3.0, 4.0, 2.0), 1: (3.1, 4.1, 2.0)}, 60.0)
+
+    monkeypatch.setattr(model, "_lift_shot", shot)
+    obs = InferenceResult(
+        players={},
+        courts={},
+        balls={},
+        actions={},
+        frame_width=1920,
+        frame_height=1080,
+        frame_count=20,
+        fps=60.0,
+        metadata={"shot_starts": [0, 10]},
+    )
+    flight = model.lift(Path("clip.mp4"), obs, [Hit(11, (0.5, 0.3))])
+    assert calls == [(0, 10, []), (10, 20, [1])]
+    assert flight is not None
+    assert set(flight.positions) == {10, 11}
+    assert flight.near(9) is None
+    assert flight.near(10) == (3.0, 4.0, 2.0)
+    assert flight.speed_after(9) is None

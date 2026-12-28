@@ -20,19 +20,14 @@ from volleyball_analysis_engine.court_finder import (
     settle,
 )
 from volleyball_analysis_engine.fixed_court import FixedCourtLibrary, marked_court, project
-from volleyball_analysis_engine.multitask_provider import COURT60_WORLD_XY
-from volleyball_analysis_engine.rally_scan import SourceSegment
-from volleyball_analysis_engine.unified_perception import UnifiedPerception
-from volleyball_analysis_engine.unified_provider import COURT60_FROM_17
+from volleyball_analysis_engine.rally_scan import SampleRunner, SourceSegment
 
 COURT = np.asarray([[0.035, -0.02, 0.2], [0.0, 0.03, 0.4], [0.0, -0.03, 1.0]])
 EDGES = np.asarray([[0, 0], [6, 0], [12, 0], [18, 0], [18, 9], [12, 9], [6, 9], [0, 9]], float)
 
 
-def seventeen() -> Any:  # noqa: ANN401
-    """Invert the published 60-point layout, so that the test does not repeat it."""
-    world = np.linalg.lstsq(COURT60_FROM_17, np.asarray(COURT60_WORLD_XY, float), rcond=None)[0]
-    return project(COURT, world)
+# In the per-frame output, court metres are centred and y points to the far sideline.
+HOMOGRAPHY = np.diag([1280, 720, 1]) @ COURT @ np.array([[1, 0, 9], [0, -1, 4.5], [0, 0, 1]])
 
 
 def test_a_locked_court_is_read_as_the_library_writes_it() -> None:
@@ -46,17 +41,18 @@ def test_a_locked_court_is_read_as_the_library_writes_it() -> None:
 
 
 def test_several_looks_are_joined_and_one_alone_is_not_enough() -> None:
-    points = seventeen()
-    moved = points + 0.2
-    found = settle(
-        [(points, 0.9, True), (points, 0.8, True), (points, 0.7, True), (moved, 0, False)]
-    )
+    moved = COURT.copy()
+    moved[0, 2] += 0.25
+    found = settle([COURT, COURT, COURT, moved, None], target=2)
     assert found is not None
+    assert found.score == pytest.approx(0.6)
     assert found.court_to_image is not None
     np.testing.assert_allclose(
         project(found.court_to_image, EDGES), project(COURT, EDGES), atol=2e-3
     )
-    assert settle([(points, 0.9, True), (moved, 0.1, False), (moved, 0.1, False)]) is None
+    assert settle([COURT, None, None], target=0) is None
+    assert settle([COURT, COURT, moved, None, None], target=2) is None
+    assert settle([None, None], target=1) is None
 
 
 def test_the_moment_on_screen_is_looked_at(tmp_path: Path) -> None:
@@ -67,21 +63,39 @@ def test_the_moment_on_screen_is_looked_at(tmp_path: Path) -> None:
     writer.release()
     levels: list[float] = []
 
-    def infer(frames: Any, *_: Any) -> list[Any]:  # noqa: ANN401
-        levels.extend(float(item[0].mean()) for item in frames)
-        return [
-            SimpleNamespace(court_points=seventeen(), court_score=0.9, court_valid=True)
-            for _ in frames
-        ]
+    def infer(frames: list[Any], fps: float) -> list[dict[str, object]]:
+        assert fps == 2.5
+        levels.extend(float(item.mean()) for item in frames)
+        return [{"court_homography": HOMOGRAPHY.tolist()} for _ in frames]
 
-    perception = cast("UnifiedPerception", SimpleNamespace(batch_size=2, infer=infer))
-    finder = CourtFinder(perception, FixedCourtLibrary(()))
+    runner = cast("SampleRunner", SimpleNamespace(sample_frames=infer))
+    finder = CourtFinder(runner, FixedCourtLibrary(()))
     found = finder.find([SourceSegment(path, 1_000_000, 4_000_000)], 3_000_000)
     assert found.source == "model"
+    assert found.court_to_image is not None
+    np.testing.assert_allclose(
+        project(found.court_to_image, EDGES), project(COURT, EDGES), atol=1e-6
+    )
     assert len(levels) == 5
     assert abs(np.median(levels) - 120) < 6
-    # At the very end there is nothing after the moment.
     assert finder.find([SourceSegment(path, 0, 3_000_000)], 2_999_000).source == "model"
+    assert finder.find([SourceSegment(path, 0, 3_000_000)], 3_000_000).source == "none"
+
+    # An unrecognized frame cannot inherit a court from the other side of a camera cut.
+    def cut(frames: list[Any], fps: float) -> list[dict[str, object]]:
+        assert fps == 2.5
+        return [
+            {
+                "shot": 0 if index < 2 else 1,
+                "court_homography": HOMOGRAPHY.tolist() if index < 2 else None,
+            }
+            for index in range(len(frames))
+        ]
+
+    other = CourtFinder(
+        cast("SampleRunner", SimpleNamespace(sample_frames=cut)), FixedCourtLibrary(())
+    )
+    assert other.find([SourceSegment(path, 0, 3_000_000)], 1_000_000).source == "none"
 
 
 def answer(request: RallyScanJobRequest, found: FoundCourt) -> Any:  # noqa: ANN401

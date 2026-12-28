@@ -11,6 +11,7 @@ from itertools import pairwise
 from math import hypot, inf
 from pathlib import Path
 from threading import Lock
+from time import perf_counter
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -100,6 +101,7 @@ def resolve_track_court_sides(frames: list[FrameObservation]) -> dict[int, str]:
 
 
 BALL_ACTIONS = {
+    "serving": "serving",
     "setting": "setting",
     "digging": "digging",
     "spiking": "spiking",
@@ -226,12 +228,15 @@ class AnalysisPipeline:
     ) -> _AnalysisExecution:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
+        queued = perf_counter()
         with self._watching:
+            start = perf_counter()
             inferred = (
                 self.provider.infer(clip_path, job, reporter)
                 if court is None
                 else self.provider.infer(clip_path, job, reporter, court=court)
             )
+        model_end = perf_counter()
         source_last_frame = inferred.frame_count - 1
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
@@ -239,22 +244,29 @@ class AnalysisPipeline:
             raise ValueError(msg)
 
         reporter(0.72, "court_projection")
-        source_players, airborne = grounded_players(inferred.players, fps=inferred.fps)
+        has_ground = inferred.metadata.get("ground_source") in {"perframe", "marked"}
+        source_players, airborne = (
+            (inferred.players, set[tuple[int, int]]())
+            if has_ground
+            else grounded_players(inferred.players, fps=inferred.fps)
+        )
         frames, homographies = self._project_frames(
             source_players,
             inferred.courts,
+            preserve_ground=has_ground and court is None,
             source_last_frame=source_last_frame,
             destination_frames=destination_frames,
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
-        frames = settle_court_positions(
-            frames,
-            {
-                (self._map_frame(frame, source_last_frame, destination_frames), track_id)
-                for frame, track_id in airborne
-            },
-        )
+        if not has_ground:
+            frames = settle_court_positions(
+                frames,
+                {
+                    (self._map_frame(frame, source_last_frame, destination_frames), track_id)
+                    for frame, track_id in airborne
+                },
+            )
         balls = self._map_balls(inferred.balls, source_last_frame, destination_frames)
         actions = self._map_actions(inferred.actions, source_last_frame, destination_frames)
         poses = self._map_poses(inferred.poses, source_last_frame, destination_frames)
@@ -272,10 +284,26 @@ class AnalysisPipeline:
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
-        reporter(0.85, "ball_3d")
+        reporter(0.84, "jersey_numbers")
+        wait_for_lift = perf_counter()
         with self._lifting:
+            read_start = perf_counter()
             numbers = self._read_numbers(clip_path, inferred)
+            reporter(0.85, "ball_3d")
+            lift_start = perf_counter()
             flight = self._lift_ball(clip_path, inferred, nearby_hits(events, players_by_frame))
+        LOGGER.info(
+            "analysis job=%s model=%s model_queue_s=%.3f perception_s=%.3f "
+            "projection_contacts_s=%.3f lift_queue_s=%.3f jersey_s=%.3f mono_s=%.3f",
+            job.ai_job_id,
+            self.model_name,
+            start - queued,
+            model_end - start,
+            wait_for_lift - model_end,
+            read_start - wait_for_lift,
+            lift_start - read_start,
+            perf_counter() - lift_start,
+        )
         if not job.key_points:
             self._complete_opening(
                 job,
@@ -452,6 +480,7 @@ class AnalysisPipeline:
         destination_frames: int,
         frame_width: int,
         frame_height: int,
+        preserve_ground: bool = False,
     ) -> tuple[list[FrameObservation], dict[int, NDArray[np.float64]]]:
         mapped: dict[int, FrameObservation] = {}
         homographies: dict[int, NDArray[np.float64]] = {}
@@ -481,7 +510,7 @@ class AnalysisPipeline:
                     frame_foot_pos=player.frame_foot_pos,
                     court_pos=(
                         player.court_pos
-                        if homography is None
+                        if homography is None or (preserve_ground and player.court_pos is not None)
                         else project_normalized_frame_point(
                             player.frame_foot_pos,
                             homography,

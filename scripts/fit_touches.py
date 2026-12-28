@@ -3,6 +3,8 @@
 The input has one JSON object per line and rally: `fps`, `names` and `signs` as `TouchSigns` gives
 them, and `touches` as triples of a frame, a kind of `touch_finder.KINDS` and whether the mark is
 sure. Mark a ball that lands as ``floor``; the time around an unsure mark is not learned from.
+``unknown`` may list pairs of frames between which nobody looked closely enough, for example after
+an attack where blocks were not always marked: a missing mark there teaches nothing either.
 
 Prints the result on rallies that were not used for the fit, thresholds included, and then writes
 the weights for all of them. Needs PyTorch (the `cpu` extra); the engine itself does not.
@@ -39,8 +41,8 @@ Array = NDArray[np.float64]
 Rally = dict[str, Any]
 FOLDS, TOLERANCE_SECONDS, UNSURE_SECONDS = 5, 0.15, 0.2
 EPOCHS, BATCH, RATE = 30, 512, 3e-3
-HIDDEN = (0, 48)
-"""One plain linear model and one with a hidden layer; their average is steadier than either."""
+HIDDEN = (0, 96, 48)
+"""One plain linear model and two with a hidden layer; their average is steadier than any."""
 START = (0.0, -2.0, -1.0, 0.0, -2.0, -1.5)
 BIAS_STEPS = {
     1: (-5.0, -4.0, -3.0, -2.0, -1.0),
@@ -63,6 +65,8 @@ def targets(rally: Rally) -> tuple[Array, Array]:
             wanted[:, KINDS.index(kind)] = np.maximum(wanted[:, KINDS.index(kind)], near)
         else:
             counts[away < UNSURE_SECONDS] = 0
+    for first, last in rally.get("unknown", ()):
+        counts[first : last + 1] = 0
     wanted /= np.maximum(wanted.sum(axis=1), 1)[:, None]
     wanted[:, NONE] = 1 - wanted.sum(axis=1)
     return wanted, counts
@@ -221,7 +225,7 @@ def main() -> None:
     for rally in rallies:
         rally["signs"] = np.asarray(rally["signs"], dtype=np.float64)
     fold = np.random.default_rng(0).permutation(len(rallies)) % FOLDS
-    with ProcessPoolExecutor(FOLDS) as workers:
+    with ProcessPoolExecutor(3) as workers:
         parts = list(workers.map(partial(unseen, rallies, fold), range(FOLDS)))
     chances = [part[i] for i in range(len(rallies)) for part in parts if i in part]
     found: list[list[FoundTouch]] = []

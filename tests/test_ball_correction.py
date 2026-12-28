@@ -154,7 +154,7 @@ def test_the_picture_decides_where_the_ball_lands() -> None:
     lands = int(np.argmax(fall[:, 2] < 0.105))
     floor, moment = fall[lands], float(down[lands])
     rise = flight_places(floor, np.asarray([0.9, -15.0, 4.5]), still, np.linspace(0, 1.5, 301))
-    after, up = times - hit / FPS, np.linspace(0, 1.5, 301)
+    after, _up = times - hit / FPS, np.linspace(0, 1.5, 301)
     truth = np.where(
         (after < moment)[:, None],
         np.column_stack([np.interp(after, down, fall[:, axis]) for axis in range(3)]),

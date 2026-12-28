@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import json
 import logging
 import os
@@ -10,6 +12,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from threading import Lock
 from typing import cast
 from uuid import UUID
 
@@ -97,6 +100,27 @@ def match_bank_descriptor_artifacts(
 
 LOGGER = logging.getLogger(__name__)
 FORGOTTEN_SECONDS = 86_400
+_GIVE_BACK_EVERY_S = 10.0
+_gave_back = Lock()
+_last_given = [-_GIVE_BACK_EVERY_S]
+
+
+def give_back_memory() -> bool:
+    """Return what finished jobs freed to the system.
+
+    The C library keeps it for every thread that ever decoded a picture. After a quarter of an hour
+    of a live match that was more than ten gigabytes, on a computer that also runs the site.
+    """
+    with _gave_back:
+        if time.monotonic() - _last_given[0] < _GIVE_BACK_EVERY_S:
+            return False
+        _last_given[0] = time.monotonic()
+    gc.collect()
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is None:
+        return False
+    trim(0)
+    return True
 
 
 def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
@@ -109,6 +133,7 @@ def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
                 await work
         finally:
             await asyncio.to_thread(shutil.rmtree, context.workspace, ignore_errors=True)
+            await asyncio.to_thread(give_back_memory)
 
     return run
 

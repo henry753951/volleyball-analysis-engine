@@ -10,7 +10,12 @@ from uuid import uuid4
 
 import pytest
 
-from volleyball_analysis_engine.worker import FORGOTTEN_SECONDS, remove_forgotten, tidied
+from volleyball_analysis_engine.worker import (
+    FORGOTTEN_SECONDS,
+    give_back_memory,
+    remove_forgotten,
+    tidied,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,3 +57,9 @@ def test_only_old_job_folders_are_forgotten(tmp_path: Path) -> None:
     assert fresh.exists()
     assert other.exists()
     assert remove_forgotten(tmp_path / "missing", now) == 0
+
+
+def test_memory_is_given_back_now_and_then() -> None:
+    """Many small jobs end every second; asking the system each time would only cost."""
+    give_back_memory()
+    assert not give_back_memory()

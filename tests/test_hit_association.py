@@ -246,9 +246,7 @@ def test_the_block_waits_for_the_attack() -> None:
             next_anchor_frame=30,
             is_terminal=False,
             balls={frame: BallObservation(frame, (0.50, 0.45), 0.95) for frame in range(1, 30)},
-            players={
-                10: (replace(blocker, court_side="left"), replace(hitter, court_side="right"))
-            },
+            players={10: (blocker, hitter)},
             actions=actions,
             poses=poses,
             frame_width=1920,

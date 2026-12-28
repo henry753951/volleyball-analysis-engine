@@ -32,6 +32,9 @@ PLAYING_BONUS = 0.25
 TEAM_BONUS = 0.15
 """Box heights that a player of the team that plays the ball next may be farther away."""
 PLAYING_ACTIONS = frozenset({"spiking", "setting", "digging", "blocking", "falling"})
+ATTACK_REACH_DISTANCE = 1.3
+"""Box heights. The ball has often left the hitter while it is still beside the block."""
+ATTACK_SHARE = 0.15
 
 
 def _empty_evidence() -> dict[str, Any]:
@@ -56,7 +59,7 @@ class HitAssociation:
         return None if best is None else float(best["normalized_distance"])
 
 
-def _hand_distance(
+def hand_distance(
     ball: BallObservation, pose: PersonPoseObservation, aspect_ratio: float
 ) -> tuple[float, str] | None:
     """Distance from the ball to the nearer hand in box heights, equal in both directions."""
@@ -86,6 +89,48 @@ def _playing_share(
     )
 
 
+def _action_share(
+    actions: dict[tuple[int, int], ActionObservation], track_id: int, frames: range, label: str
+) -> float:
+    seen = (actions.get((frame, track_id)) for frame in frames)
+    return sum(item is not None and item.label.lower() == label for item in seen) / len(frames)
+
+
+def _without_early_block(
+    ranked: list[tuple[float, int, dict[str, Any]]],
+    observed: dict[int, PlayerObservation],
+    actions: dict[tuple[int, int], ActionObservation],
+    around: range,
+) -> list[tuple[float, int, dict[str, Any]]]:
+    """Put the hitter before the block that jumps in front of them.
+
+    A block answers an attack. Before the attack its hands may be nearest to the ball, but the ball
+    belongs to whoever swings at it on the other side of the net.
+    """
+
+    def share(track_id: int, label: str) -> float:
+        return _action_share(actions, observed[track_id].source_track_id, around, label)
+
+    track_id = ranked[0][1]
+    if share(track_id, "blocking") <= share(track_id, "spiking"):
+        return ranked
+    side = observed[track_id].court_side
+    hitters = [
+        item
+        for item in ranked[1:]
+        if item[2]["normalized_distance"] <= ATTACK_REACH_DISTANCE
+        and share(item[1], "spiking") >= ATTACK_SHARE
+        and (
+            "unknown" in {side, observed[item[1]].court_side}
+            or observed[item[1]].court_side != side
+        )
+    ]
+    if not hitters:
+        return ranked
+    best = min(hitters, key=lambda item: item[0] - share(item[1], "spiking"))
+    return [best, *(item for item in ranked if item is not best)]
+
+
 def _hand_candidate(
     *,
     anchor_frame: int,
@@ -98,6 +143,7 @@ def _hand_candidate(
     actions: dict[tuple[int, int], ActionObservation],
     aspect_ratio: float,
     expected_side: CourtSide,
+    after_attack: bool,
 ) -> tuple[HitAssociation | None, dict[str, Any]]:
     """Choose the player whose hand is at the ball, compared within the same frames.
 
@@ -121,7 +167,7 @@ def _hand_candidate(
         in_frame = {player.track_id: player for player in players.get(frame, ())}
         for pose in poses.get(frame, ()):
             player = in_frame.get(pose.track_id)
-            measured = _hand_distance(balls[frame], pose, aspect_ratio)
+            measured = hand_distance(balls[frame], pose, aspect_ratio)
             if player is None or measured is None:
                 continue
             distances[pose.track_id].append(measured)
@@ -152,6 +198,8 @@ def _hand_candidate(
             )
         )
     ranked.sort(key=lambda item: item[:2])
+    if not after_attack:
+        ranked = _without_early_block(ranked, observed, actions, around)
     _, track_id, best = ranked[0]
     audit = {
         "pose_recipe": "coco17-hand-at-ball-v2",
@@ -161,7 +209,9 @@ def _hand_candidate(
         "runner_up_margin": ranked[1][0] - ranked[0][0] if len(ranked) > 1 else None,
     }
     distance = best["normalized_distance"]
-    if distance > HAND_MAXIMUM_DISTANCE:
+    swings = _action_share(actions, observed[track_id].source_track_id, around, "spiking")
+    reach = ATTACK_REACH_DISTANCE if swings >= ATTACK_SHARE else HAND_MAXIMUM_DISTANCE
+    if distance > reach:
         return None, {**audit, "pose_fallback_reason": "outside_distance_gate"}
     player = observed[track_id]
     return HitAssociation(
@@ -169,7 +219,7 @@ def _hand_candidate(
         player,
         player.frame_index,
         "pose_hand_nearest",
-        1.0 - distance / HAND_MAXIMUM_DISTANCE,
+        max(0.0, 1.0 - distance / HAND_MAXIMUM_DISTANCE),
         audit,
     ), audit
 
@@ -340,6 +390,7 @@ def associate_hit(
     frame_height: int,
     action_search_radius: int,
     expected_side: CourtSide = "unknown",
+    after_attack: bool = True,
 ) -> HitAssociation:
     """Resolve a hitter from reusable pose evidence, then degrade deterministically."""
     lower_frame = max(0, previous_anchor_frame + 1)
@@ -357,6 +408,7 @@ def associate_hit(
             actions=actions,
             aspect_ratio=frame_width / frame_height,
             expected_side=expected_side,
+            after_attack=after_attack,
         )
         if pose_match is not None:
             return pose_match

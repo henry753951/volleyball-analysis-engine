@@ -7,8 +7,11 @@ import importlib.util
 import math
 import sys
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Lock
+from queue import Full, Queue
+from threading import Event, Lock, Thread
 from typing import Any, cast
 
 import cv2
@@ -30,6 +33,8 @@ _STRONG_CHANGE, _MODERATE_CHANGE = 26, 18
 _COLOR_SHIFT, _LARGE_COLOR_SHIFT = 0.30, 0.50
 _LOW_CORRELATION = 0.30
 _HALF_RATE = 30.0
+_AHEAD = 2
+_RESIZERS = 3
 
 
 def _load(source: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
@@ -141,6 +146,57 @@ def _decode(capture: cv2.VideoCapture, path: Path) -> Iterator[Image]:
         yield cast("Image", image)
 
 
+class BackgroundReader[T]:
+    """Produces the next items in another thread while the card works on this one."""
+
+    def __init__(self, items: Iterable[T], depth: int = _AHEAD) -> None:
+        """Start reading at once."""
+        self._items = items
+        self._queue: Queue[tuple[bool, Any]] = Queue(depth)
+        self._stopped = Event()
+        self._thread = Thread(target=self._work, name="perframe-reader", daemon=True)
+        self._thread.start()
+
+    def _put(self, entry: tuple[bool, Any]) -> bool:
+        while not self._stopped.is_set():
+            try:
+                self._queue.put(entry, timeout=0.2)
+            except Full:
+                continue
+            return True
+        return False
+
+    def _work(self) -> None:
+        try:
+            for item in self._items:
+                if not self._put((True, item)):
+                    return
+            self._put((False, None))
+        except BaseException as error:  # noqa: BLE001
+            self._put((False, error))
+
+    def __iter__(self) -> Iterator[T]:
+        """Yield the items in order; what went wrong over there is raised here."""
+        while True:
+            more, item = self._queue.get()
+            if more:
+                yield item
+            elif item is None:
+                return
+            else:
+                raise item
+
+    @property
+    def running(self) -> bool:
+        """Whether the other thread still reads."""
+        return self._thread.is_alive()
+
+    def close(self) -> None:
+        """Wait until nothing reads the film any more."""
+        self._stopped.set()
+        self._thread.join()
+
+
 def _masks(output: dict[str, Any], stride: int) -> Masks:
     """Copy only the planes the optional local segmentation exporter needs."""
     fields = output["mask_fields"][0, ::stride]
@@ -162,7 +218,7 @@ def _masks(output: dict[str, Any], stride: int) -> Masks:
 class PerframeRunner:
     """One eval network, with independent causal history per clip or sample sequence."""
 
-    def __init__(self, root: Path, *, device: str, batch_size: int = 4) -> None:
+    def __init__(self, root: Path, *, device: str, batch_size: int = 14) -> None:
         """Accept the mounted model bundle, or the model subdirectory itself."""
         if batch_size < 1:
             message = "Batch size must be positive"
@@ -217,49 +273,82 @@ class PerframeRunner:
         """Read consecutive BGR samples at their actual cadence, without filling skipped frames."""
         return list(self._rows(images, fps, None)) if images else []
 
+    def _module(self) -> tuple[Any, Any, Any]:
+        if self._loaded is None:
+            message = "Per-frame predictor did not load"
+            raise RuntimeError(message)
+        return self._loaded
+
     def _rows(
         self, images: Iterable[Image], fps: float, on_masks: MaskCallback | None
     ) -> Iterator[Row]:
         self.prepare()
-        if self._loaded is None:
-            message = "Per-frame predictor did not load"
-            raise RuntimeError(message)
-        predictor, net, prepare_image = self._loaded
-        torch: Any = importlib.import_module("torch")
+        predictor, net, prepare_image = self._module()
         pil: Any = importlib.import_module("PIL.Image")
         stream = predictor.ChunkStream(net, bf16=self.device.startswith("cuda"), graph=False)
         # Match the established 30 -> 60 Hz evaluation. Never inflate a sparse 5 Hz scan.
         stride = 2 if math.isclose(fps, _HALF_RATE, abs_tol=1.0) else 1
         number = 1
         prior_shot = None
-        for shot, batch in _batches(images, fps, max(1, self.batch_size // stride)):
-            if prior_shot != shot:
-                stream.reset()
-                prior_shot = shot
-            prepared = [
-                prepare_image(pil.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)))
-                for image in batch
-            ]
-            with _MODEL_LOCK, torch.inference_mode():
-                rgb = torch.stack([entry[0] for entry in prepared]).to(self.device)
-                if stride > 1:
-                    rgb = rgb.repeat_interleave(stride, 0)
-                output = stream.step(rgb[None])
-                values = {
-                    key: output[key][0, ::stride].float().cpu()
-                    for key in (*predictor.USED, "anchor")
-                }
-                masks = _masks(output, stride) if on_masks is not None else None
-                del output, rgb
-            if on_masks is not None and masks is not None:
-                on_masks(number, masks)
-            for index, (_, size) in enumerate(prepared):
-                data = {key: value[index] for key, value in values.items()}
-                row = predictor.record(data, number, size)
-                for person, anchor in zip(
-                    row["people"], data["anchor"][data["person_valid"].bool()], strict=True
-                ):
-                    person["anchor"] = anchor.tolist()
-                row["shot"] = shot
-                yield row
-                number += 1
+
+        def prepare(image: Image) -> Any:  # noqa: ANN401
+            return prepare_image(pil.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)))
+
+        def ready(pool: ThreadPoolExecutor) -> Iterator[tuple[int, list[Future[Any]]]]:
+            for shot, batch in _batches(images, fps, max(1, self.batch_size // stride)):
+                yield shot, [pool.submit(prepare, image) for image in batch]
+
+        with (
+            ThreadPoolExecutor(_RESIZERS, "perframe-resize") as pool,
+            closing(BackgroundReader(ready(pool))) as batches,
+        ):
+            for shot, waiting in batches:
+                if prior_shot != shot:
+                    stream.reset()
+                    prior_shot = shot
+                prepared = [item.result() for item in waiting]
+                yield from self._infer(
+                    prepared,
+                    shot=shot,
+                    number=number,
+                    stride=stride,
+                    stream=stream,
+                    on_masks=on_masks,
+                )
+                number += len(prepared)
+
+    def _infer(
+        self,
+        prepared: list[Any],
+        *,
+        shot: int,
+        number: int,
+        stride: int,
+        stream: Any,  # noqa: ANN401
+        on_masks: MaskCallback | None,
+    ) -> Iterator[Row]:
+        """Run one batch and yield its rows, numbered from `number`."""
+        predictor = self._module()[0]
+        torch: Any = importlib.import_module("torch")
+        with _MODEL_LOCK, torch.inference_mode():
+            rgb = torch.stack([entry[0] for entry in prepared]).to(self.device)
+            if stride > 1:
+                rgb = rgb.repeat_interleave(stride, 0)
+            output = stream.step(rgb[None])
+            values = {
+                key: output[key][0, ::stride].float().cpu() for key in (*predictor.USED, "anchor")
+            }
+            masks = _masks(output, stride) if on_masks is not None else None
+            del output, rgb
+        if on_masks is not None and masks is not None:
+            on_masks(number, masks)
+        for index, (_, size) in enumerate(prepared):
+            data = {key: value[index] for key, value in values.items()}
+            row = predictor.record(data, number, size)
+            for person, anchor in zip(
+                row["people"], data["anchor"][data["person_valid"].bool()], strict=True
+            ):
+                person["anchor"] = anchor.tolist()
+            row["shot"] = shot
+            yield row
+            number += 1

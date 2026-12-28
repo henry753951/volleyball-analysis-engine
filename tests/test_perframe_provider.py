@@ -16,6 +16,7 @@ from volleyball_analysis_engine.fixed_court import CourtMatch
 from volleyball_analysis_engine.geometry import estimate_homography, project_normalized_frame_point
 from volleyball_analysis_engine.inference import InferenceResult
 from volleyball_analysis_engine.perframe_provider import (
+    DETAIL_SCORE,
     PerframeObservationProvider,
     court_matrix,
     rows_to_inference,
@@ -29,12 +30,14 @@ PLAN = [[50.0, 0, 640], [0, -50.0, 360], [0, 0, 1]]
 
 
 def player(identity: int = 0) -> dict[str, Any]:
+    """Everybody stands at a place of their own."""
+    aside = 5 * identity
     return {
         "role": "player",
         "id": identity,
         "score": 0.85,
-        "box": [[20, 10], [60, 60]],
-        "joints2d": [[42, 20]] * 17,
+        "box": [[20 + aside, 10], [60 + aside, 60]],
+        "joints2d": [[42 + aside, 20]] * 17,
         "action": "spiking",
         "detail": "spike",
         "action_prob": 0.8,
@@ -104,24 +107,25 @@ def test_camera_round_trip_from_centred_metres_to_mono_across_along_height() -> 
 
 def test_reset_ids_and_keep_poses_and_action_keys_in_step() -> None:
     rows = [frame(1), frame(2), frame(3, 2), frame(4, 0)]
-    rows[0]["people"] += [{"role": "coach"}, player(7)]
+    rows[0]["people"] += [{**player(3), "role": "coach"}, player(7)]
     rows[1]["people"] = [player(7), player(0)]
     rows[1]["people"][0]["anchor"] = [0.45, 0.72]
     rows[1]["people"][0]["joints2d"][9] = [-12, 20]
     result = rows_to_inference(iter(rows), width=100, height=100, fps=60)
     assert result.metadata["shot_starts"] == [0, 2, 3]
-    assert result.metadata["shot_track_ids"] == [{"0": 1, "7": 2}, {"0": 3}, {"0": 4}]
-    assert result.players[1][0].frame_foot_pos == (0.45, 0.72)
-    assert result.players[1][1].track_id == result.players[0][0].track_id
+    assert result.metadata["shot_track_ids"] == [{"1": 1, "2": 2}, {"3": 3}, {"4": 4}]
+    first, second = result.players[1]
+    assert second.frame_foot_pos == (0.45, 0.72)
+    assert first.track_id == result.players[0][0].track_id
     for i, players in result.players.items():
         for p, pose in zip(players, result.poses[i], strict=True):
             assert p.track_id == p.source_track_id == pose.track_id
             assert result.actions[i, p.track_id].track_id == p.track_id
             assert pose.status == "AVAILABLE"
-    points = result.poses[1][0].keypoints
+    points = result.poses[1][1].keypoints
     assert points is not None
     assert points[9] == (-1, -1, -1)
-    assert points[10] == (0.42, 0.2, 0.85)
+    assert points[10] == (0.77, 0.2, 0.85)
 
 
 def test_unavailable_observations_stay_absent() -> None:
@@ -153,7 +157,7 @@ def test_unavailable_observations_stay_absent() -> None:
         ("spike", "spiking"),
     ],
 )
-def test_specific_contact_types_do_not_borrow_another_class_confidence(
+def test_specific_contact_types_count_without_the_confidence_of_another_class(
     detail: str, label: str
 ) -> None:
     row = frame(1)
@@ -161,16 +165,18 @@ def test_specific_contact_types_do_not_borrow_another_class_confidence(
     result = rows_to_inference([row], width=100, height=100, fps=60)
     action = result.actions[0, 1]
     assert action.label == label
-    assert action.confidence == (0.8 if label == "spiking" else None)
+    assert action.confidence == (
+        row["people"][0]["action_prob"] if label == "spiking" else DETAIL_SCORE
+    )
 
 
-def test_invalid_frames_and_duplicate_tracks_are_rejected() -> None:
+def test_invalid_frames_are_rejected_and_a_person_seen_twice_counts_once() -> None:
     with pytest.raises(ValueError, match="source frame"):
         rows_to_inference([frame(1), frame(3)], width=100, height=100, fps=60)
     with pytest.raises(ValueError, match="empty clip"):
         rows_to_inference([], width=100, height=100, fps=60)
-    with pytest.raises(ValueError, match="duplicate"):
-        rows_to_inference([{"people": [player(), player()]}], width=100, height=100, fps=60)
+    twice = rows_to_inference([{"people": [player(), player()]}], width=100, height=100, fps=60)
+    assert len(twice.players[0]) == 1
 
 
 class Runner:
@@ -212,7 +218,7 @@ def test_worker_preserves_anchors_and_emits_pose_artifacts(tmp_path: Path) -> No
         if event.actors and event.actors[0].action
     ] == ["spiking", "spiking"]
     assert result.evidence.manifest is not None
-    assert domain.extensions["tracking"] == "perframe-shot-local"
+    assert domain.extensions["tracking"] == "perframe-repaired"
     assert runner.prepared == 1
     locked = CourtMatch("marked", np.diag([1 / 18, 1 / 9, 1]), 0)
     result2 = provider.infer(clip, job(), lambda _progress, _stage: None, court=locked)

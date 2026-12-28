@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,7 +103,7 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PerframeRunner:
         )
 
     monkeypatch.setattr(perframe_runner, "_load", load)
-    return PerframeRunner(tmp_path, device="cpu")
+    return PerframeRunner(tmp_path, device="cpu", batch_size=4)
 
 
 def test_sparse_bgr_sampling_resets_at_cuts_without_inventing_frames(
@@ -158,3 +159,21 @@ def test_invalid_frames_and_time_base(runner: PerframeRunner) -> None:
         runner.sample_frames([gray], 5)
     with pytest.raises(ValueError, match="Frame rate"):
         runner.sample_frames([gray], float("nan"))
+
+
+def test_a_broken_film_is_reported_and_a_reader_that_is_left_early_stops() -> None:
+    def film() -> Iterator[int]:
+        yield 1
+        message = "broken"
+        raise OSError(message)
+
+    reader = perframe_runner.BackgroundReader(film())
+    seen: list[int] = []
+    with pytest.raises(OSError, match="broken"):
+        seen.extend(reader)
+    reader.close()
+
+    endless = perframe_runner.BackgroundReader(iter(int, 1))
+    assert next(iter(endless)) == 0
+    endless.close()
+    assert not endless.running

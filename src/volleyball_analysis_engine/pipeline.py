@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -39,6 +39,7 @@ from .hit_type import (
     first_touch_in_play,
     is_serve,
     is_touch,
+    likely_touch,
     measure_ball_motion,
     next_side,
     refine_hit_type,
@@ -56,6 +57,7 @@ from .records import (
     PersonPoseObservation,
     PlayerObservation,
 )
+from .touch_finder import TouchFinder, phase_changes
 
 ProgressReporter = Callable[[float, str], None]
 COURT_SIDE_DEADBAND = 0.04
@@ -281,6 +283,10 @@ class AnalysisPipeline:
             homographies,
             actions=actions,
             poses=poses,
+            phases={
+                self._map_frame(frame, source_last_frame, destination_frames): phase
+                for frame, phase in inferred.ball_phases.items()
+            },
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
@@ -610,7 +616,7 @@ class AnalysisPipeline:
             max(0, round(frame * (destination_frames - 1) / source_last_frame)),
         )
 
-    def _build_events(
+    def _build_events(  # noqa: PLR0915
         self,
         job: AIJobRequest,
         balls: dict[int, BallObservation],
@@ -619,6 +625,7 @@ class AnalysisPipeline:
         *,
         actions: dict[tuple[int, int], ActionObservation],
         poses: dict[int, tuple[PersonPoseObservation, ...]],
+        phases: Mapping[int, str] | None = None,
         frame_width: int,
         frame_height: int,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -646,6 +653,11 @@ class AnalysisPipeline:
             for point in job.key_points
         ]
         first_anchor, last_anchor = self._rally_span(job)
+        finder = (
+            TouchFinder(balls, poses, actions, fps=fps, aspect_ratio=frame_width / frame_height)
+            if phases
+            else None
+        )
         proposal_specs = (
             []
             if human_specs
@@ -656,6 +668,8 @@ class AnalysisPipeline:
                 last_anchor,
                 fps=fps,
                 aspect_ratio=frame_width / frame_height,
+                finder=finder,
+                changes=phase_changes(phases or {}, total_frames, fps),
             )
         )
         human_anchors = sorted(spec.anchor for spec in human_specs)
@@ -703,7 +717,7 @@ class AnalysisPipeline:
             plays_ball = action is not None and action.label in BALL_ACTIONS
             validated = (
                 actor is not None
-                and (plays_ball or not actions)
+                and (plays_ball or not actions or finder is not None)
                 and is_touch(motion_at(spec.anchor, association), association.hand_distance)
             )
             if validated and association.player is not None:
@@ -757,7 +771,9 @@ class AnalysisPipeline:
                 frame_height=frame_height,
                 action_search_radius=action_search_radius,
                 expected_side=expected_side,
+                after_attack=current_label in {"spiking", "blocking"},
             )
+            played_from = expected_side
             expected_side, previous_label, current_label = "unknown", current_label, None
             actor = self._actor(
                 association.player, association.observation_frame, association.confidence
@@ -788,6 +804,9 @@ class AnalysisPipeline:
                         and index == 1
                         and anchor - served_at <= RECEPTION_SECONDS * fps,
                         follows_set=previous_label == "setting",
+                        previous=previous_label,
+                        same_side=played_from != "unknown"
+                        and association.player.court_side == played_from,
                     )
                     if label == "serving":
                         served_at = anchor
@@ -875,8 +894,23 @@ class AnalysisPipeline:
         *,
         fps: float,
         aspect_ratio: float,
+        finder: TouchFinder | None = None,
+        changes: Sequence[tuple[int, str, str]] = (),
     ) -> list[_EventSpec]:
         """Turn every break of the ball's flight into a contact that still needs a hitter."""
+        proposals = detect_flight_contacts(
+            balls,
+            start_frame=first_anchor,
+            end_frame=last_anchor,
+            fps=fps,
+            aspect_ratio=aspect_ratio,
+        )
+        method = "piecewise_ball_flight_v3"
+        if finder is not None:
+            method = "flight_state_and_hands_v1"
+            proposals = finder.find(
+                proposals, [item for item in changes if first_anchor < item[0] < last_anchor]
+            )
         return [
             _EventSpec(
                 anchor=proposal.frame_index,
@@ -893,7 +927,7 @@ class AnalysisPipeline:
                 detection_confidence=proposal.confidence,
                 point=None,
                 detection={
-                    "method": "piecewise_ball_flight_v3",
+                    "method": method,
                     "direction_change": proposal.direction_change,
                     "acceleration": proposal.acceleration,
                     "speed_ratio": proposal.speed_ratio,
@@ -901,13 +935,7 @@ class AnalysisPipeline:
                     "prediction_error": proposal.prediction_error,
                 },
             )
-            for proposal in detect_flight_contacts(
-                balls,
-                start_frame=first_anchor,
-                end_frame=last_anchor,
-                fps=fps,
-                aspect_ratio=aspect_ratio,
-            )
+            for proposal in proposals
         ]
 
     @staticmethod
@@ -939,16 +967,21 @@ class AnalysisPipeline:
         opens_rally: bool,
         receives_serve: bool,
         follows_set: bool,
+        previous: str | None = None,
+        same_side: bool = False,
     ) -> str:
         """Combine the hitter's action with the ball and the place in the rally."""
         court = None if association.player is None else association.player.court_pos
         if opens_rally and is_serve(motion, None if court is None else court[0]):
             return "serving"
         return refine_hit_type(
-            model_label,
+            model_label
+            if model_label in BALL_ACTIONS
+            else likely_touch(previous, same_side=same_side),
             motion,
+            receives_serve=receives_serve
             # A rally that opens inside the court opens with the reception of an unseen serve.
-            receives_serve=receives_serve or opens_rally,
+            or (opens_rally and model_label not in {"spiking", "blocking"}),
             follows_set=follows_set,
             hand_distance=association.hand_distance,
         )

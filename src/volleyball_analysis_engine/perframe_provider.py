@@ -11,6 +11,7 @@ import importlib.util
 import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
+from itertools import groupby
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
@@ -33,6 +34,7 @@ from .records import (
     PersonPoseObservation,
     PlayerObservation,
 )
+from .track_repair import repair_shot
 
 type Row = Mapping[str, Any]
 type Point = tuple[float, float]
@@ -43,6 +45,7 @@ MAX_TRACK = 65_534
 MISSING = (-1.0, -1.0, -1.0)
 MIN_JOINTS = 4
 JOINT_THRESHOLD = 0.3
+DETAIL_SCORE = 0.8
 # Only playing details qualify. A toss, a run-up and a fake jump are not hits.
 CONTACT_LABELS = {
     "serve": "serving",
@@ -184,25 +187,17 @@ def _people(
     row: Row,
     frame: int,
     matrix: Matrix | None,
-    tracks: dict[str, int],
-    *,
-    previous_tracks: int,
 ) -> None:
     players: list[PlayerObservation] = []
     poses: list[PersonPoseObservation] = []
     width, height = result.frame_width, result.frame_height
-    for person in row.get("people", ()):
-        if person["role"] != "player":
-            continue
+    for person in row["players"]:
         box = _box(person, width, height)
         if box is None:
             continue
-        source = int(person["id"])
-        if source < 0:
-            continue
-        track = tracks.setdefault(str(source), previous_tracks + len(tracks) + 1)
-        if track > MAX_TRACK or any(p.track_id == track for p in players):
-            message = f"invalid or duplicate local track {track} at frame {frame}"
+        track = int(person["track"])
+        if track > MAX_TRACK:
+            message = f"too many tracks at frame {frame}"
             raise ValueError(message)
         foot, ground = _foot(person, box, matrix)
         player = PlayerObservation(
@@ -218,12 +213,33 @@ def _people(
         poses.append(_pose(person, player, width, height))
         coarse = person.get("action")
         label = CONTACT_LABELS.get(person.get("detail", ""), coarse)
-        if label:
-            # The reported probability belongs to the coarse classification only.
-            score = _probability(person.get("action_prob")) if label == coarse else None
+        if label and not person.get("filled"):
+            # The reported probability belongs to the coarse classification. The finer one is
+            # surer of the moment of a touch, while the coarse one still says that somebody moves.
+            score = _probability(person.get("action_prob")) if label == coarse else DETAIL_SCORE
             result.actions[frame, track] = ActionObservation(frame, track, label, score)
     result.players[frame] = tuple(players)
     result.poses[frame] = tuple(poses)
+
+
+def _repaired(rows: list[Row], fps: float) -> list[dict[str, int]]:
+    """Give every player one track for the whole shot; return the tracks of each shot."""
+    tracks: list[dict[str, int]] = []
+    following = 1
+    for _shot, group in groupby(rows, key=lambda row: row.get("shot")):
+        first = following
+        following = repair_shot(list(group), fps, first)
+        tracks.append({str(track): track for track in range(first, following)})
+    return tracks
+
+
+def _add_ball(result: InferenceResult, row: Row, index: int) -> None:
+    ball = _ball(row, index, result.frame_width, result.frame_height)
+    if ball is None:
+        return
+    result.balls[index] = ball
+    if phase := row["ball"].get("phase"):
+        result.ball_phases[index] = phase
 
 
 def rows_to_inference(
@@ -239,8 +255,8 @@ def rows_to_inference(
         message = "per-frame observations need positive dimensions and a valid frame rate"
         raise ValueError(message)
     starts: list[int] = []
-    identities: list[dict[str, int]] = []
-    previous_tracks = 0
+    rows = list(rows)
+    identities = _repaired(rows, fps)
     groups: set[str] = set()
     previous_shot = None
     result = InferenceResult({}, {}, {}, {}, 0, width, height, fps)
@@ -251,16 +267,13 @@ def rows_to_inference(
         if not starts or row.get("shot") != previous_shot:
             previous_shot = row.get("shot")
             starts.append(index)
-            previous_tracks += len(identities[-1]) if identities else 0
-            identities.append({})
         matrix = court_matrix(row)
         if court is not None:
             result.courts[index] = fixed_court_frame(court, index, width=width, height=height)
         elif matrix is not None and (seen := _court(matrix, index, width, height)):
             result.courts[index] = seen
-        _people(result, row, index, matrix, identities[-1], previous_tracks=previous_tracks)
-        if ball := _ball(row, index, width, height):
-            result.balls[index] = ball
+        _people(result, row, index, matrix)
+        _add_ball(result, row, index)
         if group := row.get("group"):
             groups.add(group)
             result.group_activities[index] = GroupActivityObservation(
@@ -273,7 +286,7 @@ def rows_to_inference(
         raise ValueError(message)
     result.metadata.update(
         detector=SOURCE,
-        tracker="perframe-shot-local",
+        tracker="perframe-repaired",
         ground_source="perframe" if court is None else "marked",
         court_detector=f"{SOURCE}-court60" if court is None else f"fixed-camera:{court.name}",
         action_source=SOURCE,

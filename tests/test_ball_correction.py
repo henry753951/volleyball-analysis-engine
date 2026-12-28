@@ -134,6 +134,10 @@ def test_only_the_ball_that_never_has_to_jump_is_kept() -> None:
     kept = match_ball({**balls, **other, **late}, size=WIDTH)
     assert set(kept) == set(range(30)) - set(range(12, 16))
     assert match_ball({}, size=WIDTH) == {}
+    # Pictures were left out while the ball was hit: it is far away in the next one, and still it.
+    held = dict.fromkeys(range(30), (420.0, 505.0))
+    flown = {frame: (720.0 + 20 * (frame - 30), 480.0) for frame in range(30, 60)}
+    assert set(match_ball({**held, **flown}, size=WIDTH)) == set(range(60))
     # After a cut of the film the ball may be anywhere.
     cut = dict.fromkeys(range(30, 50), (1700.0, 800.0))
     assert set(match_ball({**balls, **cut}, size=WIDTH, cuts=[30])) == set(range(50))

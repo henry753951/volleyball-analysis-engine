@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -27,7 +27,7 @@ from volleyball_monitoring_ai import (
 from volleyball_monitoring_ai.models import KeyPointInput
 
 from .artifacts import write_inference_artifacts
-from .association import HitAssociation, associate_hit, with_known_hitter
+from .association import HitAssociation, associate_hit, hand_distance, with_known_hitter
 from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
 from .attack_reader import AttackReader
 from .ball_correction import CorrectedBall, correct_ball
@@ -194,6 +194,18 @@ def _only(
         frame: tuple(item for item in items if item.track_id == track)
         for frame, items in players.items()
     }
+
+
+def _at_hand(inferred: InferenceResult, frames: Iterable[int]) -> float:
+    """Return how close the ball comes to a hand of anybody in these frames."""
+    ratio = inferred.frame_width / inferred.frame_height
+    reaches = [
+        found[0]
+        for frame in frames
+        for pose in inferred.poses.get(frame, ())
+        if (found := hand_distance(inferred.balls[frame], pose, ratio)) is not None
+    ]
+    return min(reaches, default=inf)
 
 
 class AnalysisPipeline:
@@ -1302,7 +1314,7 @@ class AnalysisPipeline:
     def _with_match_ball(inferred: InferenceResult, marked: Sequence[int] = ()) -> InferenceResult:
         """Forget the other balls of the hall before anything is concluded from them.
 
-        Where a person marked a touch the ball seen at that moment is the ball that was touched.
+        Where a person marked a touch the ball at a hand at that moment is the ball of the match.
         """
         width, height = inferred.frame_width, inferred.frame_height
         places = {
@@ -1316,10 +1328,14 @@ class AnalysisPipeline:
         for anchor in marked:
             beside = [frame for frame in range(anchor - 3, anchor + 4) if frame in places]
             touched = min(beside, key=lambda frame: abs(frame - anchor), default=None)
-            if touched is not None and touched not in kept:
-                here = places[touched]
-                kept.difference_update(beside)
-                kept.update(f for f in beside if dist(places[f], here) <= SAME_BALL * width)
+            if touched is None or touched in kept:
+                continue
+            here = places[touched]
+            others = kept.intersection(beside)
+            same = {frame for frame in beside if dist(places[frame], here) <= SAME_BALL * width}
+            # Two balls are seen: the one that is touched is at a hand.
+            if _at_hand(inferred, same) < _at_hand(inferred, others):
+                kept = kept - others | same
         return replace(inferred, balls={frame: inferred.balls[frame] for frame in sorted(kept)})
 
     def _lift_ball(

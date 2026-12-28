@@ -480,29 +480,31 @@ def build_reid_feature_artifacts(
         for track_id, crops in decoded.items()
     }
 
-    ordered_tracks = sorted(by_track)
+    ordered_tracks = sorted(track_map)
     tracklet_ids = {
         track_id: _stable_uuid(request.evidence_set_id, f"tracklet:{track_id}")
         for track_id in ordered_tracks
     }
     visible_frames = {
-        track_id: {sample.frame_index for sample in samples}
-        for track_id, samples in by_track.items()
+        track_id: {sample.frame_index for sample in by_track.get(track_id, ())}
+        for track_id in ordered_tracks
     }
     cannot_links = {
         track_id: [
             other
             for other in ordered_tracks
-            if other != track_id and visible_frames[track_id] & visible_frames[other]
+            if other != track_id and not visible_frames[track_id].isdisjoint(visible_frames[other])
         ]
         for track_id in ordered_tracks
     }
     flattened = [
         crop for track_id in ordered_tracks for crop in selected_by_track.get(track_id, [])
     ]
-    indices_by_track: dict[int, list[int]] = defaultdict(list)
+    # Only tracks with real selected crops may participate in vector aggregation.
+    # A defaultdict lookup for a missing track would insert an empty batch.
+    indices_by_track: dict[int, list[int]] = {}
     for index, crop in enumerate(flattened):
-        indices_by_track[crop.track_id].append(index)
+        indices_by_track.setdefault(crop.track_id, []).append(index)
 
     recipes = {recipe.modality: recipe.model_namespace for recipe in request.requested_recipes}
     unsupported = {
@@ -527,7 +529,7 @@ def build_reid_feature_artifacts(
             for track_id in track_ids
         )
 
-    missing_crops = [track_id for track_id in ordered_tracks if not indices_by_track[track_id]]
+    missing_crops = [track_id for track_id in ordered_tracks if track_id not in indices_by_track]
     for modality in recipes:
         if missing_crops:
             unavailable_for(

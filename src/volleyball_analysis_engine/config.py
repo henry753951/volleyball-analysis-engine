@@ -70,7 +70,6 @@ class Settings(BaseSettings):
     reid_kpr_enabled: bool = False
     # Measured courts of known fixed cameras, one .npz per camera. Missing directory: feature off.
     fixed_court_root: Path = Path(".models/rally_scan/courts")
-    rally_scan_batch_size: int = Field(default=8, ge=1, le=64)
     reid_feature_batch_size: int = Field(default=32, ge=1, le=256)
     reid_feature_candidate_frames: int = Field(default=60, ge=6, le=240)
     reid_feature_selected_frames: int = Field(default=6, ge=1, le=24)

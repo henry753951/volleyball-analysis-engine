@@ -619,11 +619,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
     )
     if scan_runner is not None:
         scan_runner.validate_assets()
-    rally_scanner = (
-        RallyScanner(scan_runner, batch_size=settings.rally_scan_batch_size)
-        if scan_runner is not None
-        else None
-    )
+    rally_scanner = RallyScanner(scan_runner) if scan_runner is not None else None
     court_finder = CourtFinder(scan_runner, FixedCourtLibrary.load(settings.fixed_court_root))
 
     async def handle_rally_scan(context: ProviderWorkContext) -> None:

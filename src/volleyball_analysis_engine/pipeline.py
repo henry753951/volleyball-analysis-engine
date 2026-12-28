@@ -383,6 +383,13 @@ class AnalysisPipeline:
                 source_of,
             )
             self._add_launches(events, corrected, inferred, source_of)
+            dead = self._dead_from(events, corrected.flight, source_of)
+            # What rolls through the picture afterwards is not played any more.
+            balls = {
+                frame: ball
+                for frame, ball in balls.items()
+                if dead is None or source_of(frame) <= dead
+            }
         tracks = self._build_tracks(frames)
         paths = self._build_paths(events)
 
@@ -1401,6 +1408,15 @@ class AnalysisPipeline:
             "quality_flags": ["serve_from_ball_3d"],
             "extensions": {"detection": {"method": "ball_3d_serve"}},
         }
+
+    @staticmethod
+    def _dead_from(
+        events: list[dict[str, Any]], flight: BallFlight, source_frame: Callable[[int], int]
+    ) -> int | None:
+        """Return the frame at which the ball lies on the floor after the last touch."""
+        if not events:
+            return None
+        return flight.lands_after(source_frame(int(events[-1]["anchor_frame_index"])))
 
     @staticmethod
     def _correct_ball(

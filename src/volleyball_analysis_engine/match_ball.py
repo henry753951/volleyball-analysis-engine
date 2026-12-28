@@ -14,6 +14,8 @@ import numpy as np
 
 STEP, SLACK = 0.045, 0.06
 """Shares of the picture's width: how far a ball gets in a frame, and what else may add to it."""
+FARTHEST = 0.45
+"""However long it was hidden: a ball seen farther away is another one."""
 JOINS_FRAMES = 3
 
 
@@ -41,7 +43,7 @@ def _one_shot(
 
     def reachable(before: int, after: int) -> bool:
         way = float(np.hypot(*np.subtract(balls[after], balls[before])))
-        return way <= (STEP * (after - before) + SLACK) * size
+        return way <= min(STEP * (after - before) + SLACK, FARTHEST) * size
 
     pieces: list[list[int]] = [[frames[0]]]
     for frame in frames[1:]:

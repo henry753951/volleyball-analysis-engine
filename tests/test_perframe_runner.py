@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -178,3 +179,21 @@ def test_a_broken_film_is_reported_and_a_reader_that_is_left_early_stops() -> No
     assert next(iter(endless)) == 0
     endless.close()
     assert not endless.running
+
+
+def test_only_full_batches_run_compiled() -> None:
+    """Another size would be compiled anew in the middle of a match."""
+
+    def plain(_: object) -> str:
+        return "plain"
+
+    def compiled(_: object) -> str:
+        return "compiled"
+
+    torch = SimpleNamespace(compile=Mock(return_value=compiled))
+    forward = perframe_runner.for_full_batches(plain, torch)
+    full = np.zeros(perframe_runner.FULL_BATCH)
+    assert forward(full) == "compiled"
+    assert forward([full, np.zeros(1)]) == "compiled"
+    assert forward(np.zeros(3)) == "plain"
+    torch.compile.assert_called_once_with(plain, dynamic=False)

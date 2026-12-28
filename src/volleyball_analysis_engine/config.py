@@ -28,8 +28,8 @@ class Settings(BaseSettings):
     # "all" starts one process for the rally analysis and one for everything beside it, because
     # they would otherwise wait for each other's Python code and leave the GPU idle.
     role: Literal["all", "analysis", "helpers"] = "all"
-    # The next rally is watched while the ball of the one before is lifted into 3D.
-    analysis_concurrency: int = Field(default=2, ge=1, le=4)
+    # One rally is watched, one is lifted into 3D, and the next is loaded so nobody waits for it.
+    analysis_concurrency: int = Field(default=3, ge=1, le=4)
     device: str = "cuda:0"
     detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
     reid_every: int = Field(default=1, ge=1, le=30)

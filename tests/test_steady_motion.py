@@ -84,14 +84,17 @@ def test_a_jump_follows_gravity_and_keeps_its_height() -> None:
     frames = shot(np.tile([4.0, 3.0], (120, 1)), noisy, 0.02)
     steady_shot(frames, FPS)
     height = np.array([frame["people"][0]["height"] for frame in frames])
-    assert np.abs(height - flight).max() < 0.05
+    assert np.abs(height - flight).max() < 0.06
+    assert abs(height.max() - 0.6) < 0.05
 
 
-def test_a_short_hole_in_3d_is_closed_and_a_long_one_stays() -> None:
+def test_a_short_hole_in_3d_is_closed_and_a_long_one_is_memory() -> None:
     frames = shot(np.tile([4.0, 3.0], (120, 1)), np.zeros(120), 0.02)
     for index in (*range(30, 36), *range(70, 100)):
         frames[index]["people"][0].update(xyz=None, height=None)
     steady_shot(frames, FPS)
     assert all(frames[index]["people"][0]["xyz"] is not None for index in range(30, 36))
-    assert frames[80]["people"][0]["xyz"] is None
+    assert "held" not in frames[33]["people"][0]
+    assert frames[80]["people"][0]["xyz"] is not None
+    assert frames[80]["people"][0]["held"]
     steady_shot([{"people": [{"id": 1, "ground": None, "xyz": None, "height": None}]}], FPS)

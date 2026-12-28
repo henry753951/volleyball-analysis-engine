@@ -33,7 +33,8 @@ DUPLICATE_POSE = 0.12
 SPEED_FRAMES = 8
 KEEP_SECONDS = 0.25
 FILL_SECONDS = 0.25
-TEAM_PLAYERS = 12
+MOST_PEOPLE = 18
+"""More than play: who of them does is decided later, see `court_roster`."""
 NET_M = 0.6
 FLAT = ("box", "joints2d", "joints3d_m", "court_xy_m", "anchor")
 
@@ -204,8 +205,8 @@ def repair_shot(rows: Sequence[Mapping[str, Any]], fps: float, first_track: int 
     chosen: list[_Piece] = []
     for piece in players:
         at = np.asarray(piece.frames)
-        # Whoever is mostly a thirteenth player is somebody at the side of the court.
-        if np.median(crowd[at]) >= TEAM_PLAYERS:
+        # Whoever is mostly one too many is somebody at the side of the court.
+        if np.median(crowd[at]) >= MOST_PEOPLE:
             continue
         crowd[at] += 1
         chosen.append(piece)

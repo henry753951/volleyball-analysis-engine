@@ -21,6 +21,7 @@ import numpy as np
 from numpy.typing import NDArray
 from volleyball_monitoring_ai import AIJobRequest
 
+from .court_roster import settle_shot
 from .fixed_court import CourtMatch, project
 from .geometry import COURT_HEIGHT_M, COURT_WIDTH_M
 from .inference import InferenceResult, ProgressReporter, normalize_frame_bbox
@@ -227,8 +228,9 @@ def _repaired(rows: list[Row], fps: float) -> list[dict[str, int]]:
     tracks: list[dict[str, int]] = []
     following = 1
     for _shot, group in groupby(rows, key=lambda row: row.get("shot")):
-        first = following
-        following = repair_shot(list(group), fps, first)
+        first, shot = following, list(group)
+        repair_shot(shot, fps, first)
+        following = settle_shot(shot, fps, first)
         tracks.append({str(track): track for track in range(first, following)})
     return tracks
 

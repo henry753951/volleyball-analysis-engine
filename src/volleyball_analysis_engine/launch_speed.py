@@ -28,6 +28,10 @@ WORST_RMS_PX = 9.0
 EARLIEST_S, LATEST_S = -0.05, 0.12
 FASTEST_MPS = 36.0
 STEP_S = 0.01
+# A few frames catch the noise of a slow ball; only without a longer stretch they have to do.
+ENOUGH_S = 0.1
+# No ball leaves the hand this much faster than it gets to the next player on average.
+MOST_OVER_AVERAGE = 1.6
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,15 +146,20 @@ def launch_speed(
         first /= np.linalg.norm(first)
         sights[frame] = (first, np.cross(ray, first), float(intrinsic[0, 0]))
     least = max(4, round(LEAST_FRAMES_S * fps))
-    best: Launch | None = None
+    limit = FASTEST_MPS
+    if end is not None and end[0] > anchor:
+        way = float(np.linalg.norm(np.subtract(end[1].point, start.point)))
+        limit = MOST_OVER_AVERAGE * way * fps / (end[0] - anchor)
+    found: list[Launch] = []
     for first_frame in sorted(sights):
         if first_frame > anchor + round(LATEST_S * fps):
             break
-        found = _longest(camera, sights, first_frame, least, fps=fps, start=start, end=end)
-        # The first frames after the hand are the fastest: what comes later is the same flight.
-        if found is not None and (best is None or found.speed_mps > best.speed_mps * 1.06):
-            best = found
-    return best
+        launch = _longest(camera, sights, first_frame, least, fps=fps, start=start, end=end)
+        if launch is not None and launch.speed_mps <= limit:
+            found.append(launch)
+    long = [item for item in found if (item.frames[-1] - item.frames[0]) / fps >= ENOUGH_S]
+    # The first frames after the hand are the fastest: what comes later is the same flight.
+    return max(long or found, key=lambda item: item.speed_mps, default=None)
 
 
 def _longest(

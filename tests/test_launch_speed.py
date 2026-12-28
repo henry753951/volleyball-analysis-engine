@@ -68,3 +68,18 @@ def test_says_nothing_when_the_ball_was_blocked_at_once() -> None:
     start = Place((3.0, 7.6, 2.75), (0.6, 0.6, 0.35))
     late = {frame: ball for frame, ball in seen.items() if frame >= 60}
     assert launch_speed(camera(), late, 60, fps=FPS, start=start, end=None, until=62) is None
+
+
+def test_a_tip_stays_slow_even_when_the_ball_jitters_in_the_picture() -> None:
+    speed = np.asarray([0.4, 6.0, 2.0])
+    end = (60 + 48, Place((3.4, 11.6, 0.9), (1.0, 1.0, 0.7)))
+    found = launch_speed(
+        camera(),
+        film(speed, 60, 4.0),
+        60,
+        fps=FPS,
+        start=Place((3.0, 7.6, 2.75), (0.6, 0.6, 0.35)),
+        end=end,
+    )
+    assert found is not None
+    assert found.speed_mps * 3.6 < 36

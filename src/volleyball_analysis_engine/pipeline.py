@@ -32,6 +32,7 @@ from .attack_reader import THRESHOLD as ATTACK_THRESHOLD
 from .attack_reader import AttackReader
 from .ball_correction import CorrectedBall, correct_ball
 from .ball_flight import detect_flight_contacts
+from .ball_physics import stretches
 from .contact_detection import MIN_BALL_CONFIDENCE
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
@@ -384,12 +385,13 @@ class AnalysisPipeline:
             )
             self._add_launches(events, corrected, inferred, source_of)
             dead = self._dead_from(events, corrected.flight, source_of)
-            # What rolls through the picture afterwards is not played any more.
-            balls = {
-                frame: ball
-                for frame, ball in balls.items()
-                if dead is None or source_of(frame) <= dead
-            }
+            balls = self._followed_in_picture(
+                balls,
+                corrected,
+                dead,
+                source_of,
+                size=(inferred.frame_width, inferred.frame_height),
+            )
         tracks = self._build_tracks(frames)
         paths = self._build_paths(events)
 
@@ -435,6 +437,14 @@ class AnalysisPipeline:
                         *(round(value, 2) for value in position),
                     ]
                     for frame, position in sorted(flight.positions.items())
+                ],
+                # First and last frame of every stretch that no picture shows.
+                "calculated": [
+                    [
+                        self._map_frame(first, source_last_frame, destination_frames),
+                        self._map_frame(last, source_last_frame, destination_frames),
+                    ]
+                    for first, last in stretches(corrected.calculated if corrected else ())
                 ],
             }
         domain = AnalysisDomainData.model_validate(
@@ -1408,6 +1418,32 @@ class AnalysisPipeline:
             "quality_flags": ["serve_from_ball_3d"],
             "extensions": {"detection": {"method": "ball_3d_serve"}},
         }
+
+    @staticmethod
+    def _followed_in_picture(
+        balls: dict[int, BallObservation],
+        corrected: CorrectedBall,
+        dead: int | None,
+        source_frame: Callable[[int], int],
+        *,
+        size: tuple[int, int],
+    ) -> dict[int, BallObservation]:
+        """Show the ball also where nobody saw it, by its way in space.
+
+        Such a place has the confidence 0: it is drawn, but it is no observation. What rolls through
+        the picture after the ball is dead may be any ball, so there the way in space counts alone.
+        """
+        kept = {
+            frame: ball
+            for frame, ball in balls.items()
+            if dead is None or source_frame(frame) <= dead
+        }
+        unseen = corrected.unseen_in_picture(after=dead)
+        for frame, (x, y) in unseen.items():
+            across, down = x / size[0], y / size[1]
+            if frame not in kept and 0 <= across <= 1 and 0 <= down <= 1:
+                kept[frame] = BallObservation(frame, (across, down), confidence=0.0)
+        return dict(sorted(kept.items()))
 
     @staticmethod
     def _dead_from(

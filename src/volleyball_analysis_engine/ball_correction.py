@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 from numpy.typing import NDArray
 
+from .ball_physics import in_picture, keep_moving
 from .film_clock import FilmClock
 from .flight_fit import LEAST_CONFIDENCE, Flight, Touch, fit_flights
 from .launch_speed import way_speed
@@ -40,6 +41,24 @@ class CorrectedBall:
     clock: Array
     balls: Mapping[int, tuple[float, float]]
     """Places of the ball of the match in the picture, in pixels."""
+    calculated: frozenset[int] = frozenset()
+    """Frames whose place no picture shows: it follows from the laws of a flight."""
+
+    def unseen_in_picture(self, *, after: int | None = None) -> dict[int, tuple[float, float]]:
+        """Return where the picture would show the ball in the frames in which nobody saw it.
+
+        `after` this frame it does not matter whether a ball was seen.
+        """
+        found: dict[int, tuple[float, float]] = {}
+        for frame, (along, across, height) in self.flight.positions.items():
+            seen = frame in self.balls and (after is None or frame <= after)
+            shot = None if seen else self.flight.camera_at(frame)
+            if shot is None:
+                continue
+            place = in_picture(shot[2], frame, np.asarray([across, along, height]))
+            if place is not None:
+                found[frame] = place
+        return found
 
     def leaving(self, frame: int) -> Flight | None:
         """Return the flight that a touch at this frame begins."""
@@ -107,21 +126,21 @@ def correct_ball(
     clock = rough.times.copy()
     positions = dict(flight.positions)
     cameras = list(flight.cameras)
+    played = [
+        Touch(
+            frame,
+            KINDS.get(label or "", ""),
+            None if place is None else (place[1] * 9, place[0] * 18),
+        )
+        for frame, label, place in touches
+    ]
     flights: list[Flight] = []
     for index, (start, stop, camera) in enumerate(flight.cameras):
         fitted = fit_flights(
             camera,
             balls,
             flight.positions,
-            [
-                Touch(
-                    frame,
-                    KINDS.get(label or "", ""),
-                    None if place is None else (place[1] * 9, place[0] * 18),
-                )
-                for frame, label, place in touches
-                if start < frame < stop
-            ],
+            [touch for touch in played if start < touch.frame < stop],
             first=start,
             last=stop - 1,
             clock=rough,
@@ -133,10 +152,13 @@ def correct_ball(
         if fitted.clock is not None and fitted.camera is not None:
             clock[start:stop] = fitted.clock.times[start:stop]
             cameras[index] = (start, stop, fitted.camera)
+    moving = keep_moving(
+        positions, cameras, balls, played, flights=flights, frames=frames, fps=flight.fps
+    )
     corrected = replace(
         flight,
-        positions=positions,
+        positions=moving.positions,
         cameras=tuple(cameras),
-        metadata={**flight.metadata, "correction": "flights_v1"},
+        metadata={**flight.metadata, "correction": "flights_v2"},
     )
-    return CorrectedBall(corrected, tuple(flights), clock, balls)
+    return CorrectedBall(corrected, tuple(flights), clock, balls, moving.calculated)

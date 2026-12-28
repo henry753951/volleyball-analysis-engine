@@ -424,6 +424,18 @@ def keep_moving(
     return MovingBall(kept, frozenset(f for f in mover.calculated if f in kept))
 
 
+def meet(places: Mapping[int, Place], frame: int, known: Place) -> dict[int, Place]:
+    """Lead the ball through a known place; the frames beside it move with it, less and less."""
+    miss = np.subtract(known, places[frame])
+    result = dict(places)
+    for beside in range(-MEETS_FRAMES + 1, MEETS_FRAMES):
+        if frame + beside in places:
+            share = 1 - abs(beside) / MEETS_FRAMES
+            x, y, z = np.asarray(places[frame + beside]) + miss * share * share * (3 - 2 * share)
+            result[frame + beside] = (float(x), float(y), max(BALL_RADIUS_M, float(z)))
+    return result
+
+
 def stretches(frames: Iterable[int]) -> list[tuple[int, int]]:
     """Return the first and the last frame of every unbroken stretch."""
     found: list[tuple[int, int]] = []

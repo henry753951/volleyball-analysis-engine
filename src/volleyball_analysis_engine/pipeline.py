@@ -402,13 +402,9 @@ class AnalysisPipeline:
         )
         if flight is not None and corrected is not None:
             flight = corrected.flight
-            self._add_flight(
-                events,
-                flight,
-                source_of,
-            )
+            self._add_flight(events, corrected, source_of)
             self._add_launches(events, corrected, inferred, source_of)
-            dead = self._dead_from(events, corrected.flight, source_of)
+            dead = self._dead_from(events, corrected, source_of)
             balls = self._followed_in_picture(
                 balls,
                 corrected,
@@ -1485,12 +1481,12 @@ class AnalysisPipeline:
 
     @staticmethod
     def _dead_from(
-        events: list[dict[str, Any]], flight: BallFlight, source_frame: Callable[[int], int]
+        events: list[dict[str, Any]], corrected: CorrectedBall, source_frame: Callable[[int], int]
     ) -> int | None:
         """Return the frame at which the ball lies on the floor after the last touch."""
         if not events:
             return None
-        return flight.lands_after(source_frame(int(events[-1]["anchor_frame_index"])))
+        return corrected.lands_after(source_frame(int(events[-1]["anchor_frame_index"])))
 
     @staticmethod
     def _correct_ball(
@@ -1567,23 +1563,18 @@ class AnalysisPipeline:
                     [round(after, 3), *(round(value, 2) for value in place_m)]
                     for after, *place_m in corrected.path(anchor)
                 ]
-            if speed is not None and launch is not None and not measured["speed_path"]:
-                measured["speed_path"] = [
-                    [
-                        round((launch.frames[step] - anchor) / inferred.fps, 3),
-                        *(round(value, 2) for value in (along, across, max(height, 0.0))),
-                    ]
-                    for step, (across, along, height) in enumerate(launch.path)
-                ]
             if speed is None and label == "spiking":
                 # Too short before the block: no figure is better than the smoothed one.
                 measured["speed_after_mps"] = None
 
     @staticmethod
     def _add_flight(
-        events: list[dict[str, Any]], flight: BallFlight, source_frame: Callable[[int], int]
+        events: list[dict[str, Any]],
+        corrected: CorrectedBall,
+        source_frame: Callable[[int], int],
     ) -> None:
         """Describe every contact by the 3D ball: place, height and the speed it leaves with."""
+        flight = corrected.flight
         for event in events:
             anchor = source_frame(int(event["anchor_frame_index"]))
             position = flight.near(anchor)
@@ -1617,12 +1608,15 @@ class AnalysisPipeline:
         last = source_frame(int(events[-1]["anchor_frame_index"]))
         extensions = cast("dict[str, Any]", events[-1]["extensions"])
         detection = cast("dict[str, Any]", extensions.get("detection") or {})
-        floor = flight.lands_after(last)
+        floor = corrected.lands_after(last)
         if floor is not None and "ball_3d" in detection:
             along, across, _ = flight.positions[floor]
             detection["ball_3d"]["lands"] = {
                 "after_s": round((floor - last) / flight.fps, 2),
                 "court_pos": {"x": round(along / 18, 4), "y": round(across / 9, 4)},
+                # The picture shows it jump up there; a place that was worked out decides nothing.
+                "seen": floor == corrected.bounce,
+                "calculated": floor in corrected.calculated,
             }
 
     @staticmethod

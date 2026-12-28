@@ -65,6 +65,13 @@ MOST_FILLED_S, MOST_FALL_S = 0.7, 0.9
 DECOY_M = 1.5
 """A ball in the picture this far from the way Mono found is some other ball."""
 FASTEST_MPS = 45.0
+BOUNCE_S, BOUNCE_LEAST = 0.09, 4
+"""So long before and after a bounce the ball flies evenly, and so often it has to be seen."""
+FALLS_PX_S, TURNS_PX_S = 90.0, 220.0
+"""Down in the picture before a bounce, and how much of that turns round in one frame."""
+STRAIGHT_PX = 7.0
+MOST_DEPTH_OFF_M, FLOOR_PLACE_SIGMA_M = 4.0, 0.12
+"""Mono may have a low ball this much too near or too far; more means that it was no bounce."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +203,62 @@ class _Rally:
             self.focal[at] = sight.focal
             if sight.depth is not None:
                 self.deep[at], self.depth[at] = True, sight.depth
+
+    def bounce_seen(self, pictures: Mapping[int, tuple[float, float]]) -> Touch | None:
+        """Find where the picture shows the ball jump up from the floor after the last touch.
+
+        It falls evenly, turns round and rises evenly. The two lines cross at the moment it was on
+        the floor, also when just that picture was left out, and there one sight line is enough to
+        tell the place.
+        """
+        if not self.given:
+            return None
+        reach = max(BOUNCE_LEAST, round(BOUNCE_S * self.fps))
+        for at in range(max(self.given) + reach, self.last - 2):
+            before = self._line(pictures, range(at - reach, at + 1), at)
+            after = self._line(pictures, range(at + 1, at + reach + 2), at)
+            if before is None or after is None:
+                continue
+            down, up = float(before[1][1]), float(after[1][1])
+            if down < FALLS_PX_S or down - up < TURNS_PX_S or up > 0.3 * down:
+                continue
+            meets = float(np.clip((after[0][1] - before[0][1]) / (down - up), 0.0, 0.06))
+            place = self._floor_at(at, before[0] + before[1] * meets)
+            if place is not None:
+                return Touch(at, "floor", place)
+        return None
+
+    def _line(
+        self, pictures: Mapping[int, tuple[float, float]], frames: range, at: int
+    ) -> Array | None:
+        """Place and speed in the picture at a frame, if the ball moves on evenly around it."""
+        seen = [frame for frame in frames if frame in pictures]
+        if len(seen) < BOUNCE_LEAST - 1:
+            return None
+        times = self.clock[np.asarray(seen)] - self.clock[at]
+        rows = np.column_stack([np.ones(len(seen)), times])
+        places = np.asarray([pictures[frame] for frame in seen])
+        line = np.asarray(np.linalg.lstsq(rows, places, rcond=None)[0], np.float64)
+        return line if float(np.abs(rows @ line - places).max()) <= STRAIGHT_PX else None
+
+    def _floor_at(self, at: int, picture: Array) -> tuple[float, float] | None:
+        """Return the floor behind a point of the picture, if the ball can have been that low."""
+        intrinsic, rotation = self.camera.at(at)
+        ray = rotation.T @ np.linalg.inv(intrinsic) @ np.asarray([*picture, 1.0])
+        if ray[2] >= 0:
+            return None
+        way = ray * (BALL_RADIUS_M - self.camera.center[2]) / ray[2]
+        place = self.camera.center + way
+        near = [
+            f - self.first for f in range(at - 3, at + 4) if 0 <= f - self.first < len(self.deep)
+        ]
+        depths = [self.depth[f] for f in near if self.deep[f]]
+        if (
+            not depths
+            or abs(float(np.linalg.norm(way)) - float(np.median(depths))) > MOST_DEPTH_OFF_M
+        ):
+            return None
+        return float(place[0]), float(place[1])
 
     def solve(self) -> list[Flight]:
         """Fit every flight; where one does not fit, look for a touch that nobody saw."""
@@ -429,6 +492,7 @@ class _Rally:
             [axes, axes * times[:, None, None], axes * 0.5 * times[:, None, None] ** 2], axis=2
         )
         now = np.zeros((len(frames), 3))
+        here = np.zeros((len(frames), 3))
         if first:
             now[:, 2] = depth
         else:
@@ -442,6 +506,18 @@ class _Rally:
             tilt = now[:, side] / now[:, 2]
             rows = ways[:, side] - tilt[:, None] * ways[:, 2]
             add(at, rows, offset[:, side] - tilt * offset[:, 2] - now[:, side], sigma)
+        if not first:
+            # As long as the picture shows it flying on it has not touched the floor yet.
+            low = here[:, 2] < BALL_RADIUS_M
+            if low.any():
+                up = np.concatenate(
+                    [
+                        np.repeat(np.asarray([[0.0, 0.0, 1.0]]), int(low.sum()), axis=0) * scale
+                        for scale in (1.0, times[low][:, None], 0.5 * times[low][:, None] ** 2)
+                    ],
+                    axis=1,
+                )
+                add(at, up, BALL_RADIUS_M - bent[low, 2], 0.05)
         if deep.any():
             far = DEPTH_SIGMA_M * np.sqrt(max(1.0, float(deep.sum()) / DEPTH_VOTES))
             rows = np.column_stack([ways[deep, 2], -np.ones(int(deep.sum()))])
@@ -456,6 +532,8 @@ class _Rally:
         up = np.asarray([[0.0, 0.0, 1.0]])
         if touch.kind == "floor":
             add(at, up, np.asarray([BALL_RADIUS_M]), 0.04)
+            if touch.place is not None:
+                add(at, np.eye(3)[:2], np.asarray(touch.place), FLOOR_PLACE_SIGMA_M)
             return
         if touch.kind in HEIGHTS:
             height, spread = HEIGHTS[touch.kind]
@@ -507,6 +585,8 @@ class FittedShot:
     flights: tuple[Flight, ...] = ()
     clock: FilmClock | None = None
     camera: ShotCamera | None = None
+    bounce: Touch | None = None
+    """Where and when the picture shows the ball on the floor after the last touch."""
 
 
 def fit_flights(
@@ -530,6 +610,7 @@ def fit_flights(
     inside = {frame: ball for frame, ball in balls.items() if first <= frame <= last}
     flights: list[Flight] = []
     sights: dict[int, _Sight] = {}
+    bounce: Touch | None = None
     for jitter in (ROUGH_JITTER, FRAME_JITTER):
         camera = camera.at_times(clock.times)
         sights = _sights(camera, inside, world, fps)
@@ -545,12 +626,18 @@ def fit_flights(
             clock=clock.times,
             jitter=jitter,
         )
+        bounce = rally.bounce_seen(inside)
+        if bounce is not None:
+            for beside in range(bounce.frame - LEAST_FRAMES, bounce.frame + LEAST_FRAMES + 1):
+                if beside not in rally.given:
+                    rally.touches.pop(beside, None)
+            rally.touches[bounce.frame] = bounce
         flights = rally.solve()
         if not clock.cycle or jitter == FRAME_JITTER:
             break
         clock = clock.corrected(rally.late(flights))
     result = _positions(camera, sights, kept, world, flights, last=last, clock=clock)
-    return FittedShot(result, tuple(flights), clock, camera)
+    return FittedShot(result, tuple(flights), clock, camera, bounce)
 
 
 def _positions(

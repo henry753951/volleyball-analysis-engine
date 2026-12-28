@@ -141,3 +141,53 @@ def test_only_the_ball_that_never_has_to_jump_is_kept() -> None:
     # After a cut of the film the ball may be anywhere.
     cut = dict.fromkeys(range(30, 50), (1700.0, 800.0))
     assert set(match_ball({**balls, **cut}, size=WIDTH, cuts=[30])) == set(range(50))
+
+
+def test_the_picture_decides_where_the_ball_lands() -> None:
+    """Mono has it two metres too near and inside; the ball jumps up just beyond the side line."""
+    frames, camera = 110, _camera(110)
+    times = np.arange(frames) / FPS
+    still = np.zeros(3)
+    hand, hit = np.asarray([8.6, 10.2, 2.9]), 30
+    down = np.linspace(0, 1, 201)
+    fall = flight_places(hand, np.asarray([1.2, -20.0, -3.0]), still, down)
+    lands = int(np.argmax(fall[:, 2] < 0.105))
+    floor, moment = fall[lands], float(down[lands])
+    rise = flight_places(floor, np.asarray([0.9, -15.0, 4.5]), still, np.linspace(0, 1.5, 301))
+    after, up = times - hit / FPS, np.linspace(0, 1.5, 301)
+    truth = np.where(
+        (after < moment)[:, None],
+        np.column_stack([np.interp(after, down, fall[:, axis]) for axis in range(3)]),
+        np.column_stack(
+            [
+                np.interp(after - moment, np.linspace(0, 1.5, 301), rise[:, axis])
+                for axis in range(3)
+            ]
+        ),
+    )
+    truth[:hit] = hand
+    toward = camera.center - truth
+    toward /= np.linalg.norm(toward, axis=1)[:, None]
+    mono = truth - toward * 2.0
+    flight = BallFlight(
+        {f: (float(y), float(x), float(max(z, 0.0))) for f, (x, y, z) in enumerate(mono)},
+        FPS,
+        cameras=((0, frames, camera),),
+    )
+    hitter = (float(hand[1]) / 18, float(hand[0]) / 9)
+    ball = correct_ball(
+        flight,
+        _seen(camera, truth),
+        [(hit, "spiking", hitter)],
+        frames=frames,
+        size=(WIDTH, HEIGHT),
+    )
+    landed = ball.lands_after(hit)
+    assert landed is not None
+    assert landed == pytest.approx(hit + moment * FPS, abs=2)
+    along, across, height = ball.flight.positions[landed]
+    assert (along, across) == pytest.approx((floor[1], floor[0]), abs=0.3)
+    assert height == pytest.approx(0.105, abs=0.01)
+    # The stretch whose speed is shown lies on the way that is drawn.
+    for since, *place in ball.path(hit):
+        assert tuple(place) == ball.flight.positions[hit + round(since * FPS)]

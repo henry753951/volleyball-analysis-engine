@@ -8,9 +8,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 from numpy.typing import NDArray
 
-from .ball_physics import in_picture, keep_moving
+from .ball_physics import in_picture, keep_moving, meet
 from .film_clock import FilmClock
-from .flight_fit import LEAST_CONFIDENCE, Flight, Touch, fit_flights
+from .flight_fit import BALL_RADIUS_M, LEAST_CONFIDENCE, Flight, Touch, fit_flights
 from .launch_speed import way_speed
 from .match_ball import match_ball
 from .mono_ball import BallFlight
@@ -43,6 +43,14 @@ class CorrectedBall:
     """Places of the ball of the match in the picture, in pixels."""
     calculated: frozenset[int] = frozenset()
     """Frames whose place no picture shows: it follows from the laws of a flight."""
+    bounce: int | None = None
+    """The frame in which the picture shows the ball on the floor after the last touch."""
+
+    def lands_after(self, frame: int) -> int | None:
+        """Find where the ball comes down; what the picture shows goes before the calculated way."""
+        if self.bounce is not None and self.bounce > frame:
+            return self.bounce
+        return self.flight.lands_after(frame)
 
     def unseen_in_picture(self, *, after: int | None = None) -> dict[int, tuple[float, float]]:
         """Return where the picture would show the ball in the frames in which nobody saw it.
@@ -76,7 +84,11 @@ class CorrectedBall:
         """
         flight = self.leaving(frame)
         if flight is None:
-            return measured
+            # Without a flight that fits, the figure has at least to fit the way that is drawn.
+            drawn = self._drawn_speed(frame)
+            if measured is None or drawn is None:
+                return None
+            return measured if 1 / AGREES < drawn / max(measured, 0.1) < AGREES else drawn
         speed = float(np.linalg.norm(flight.speed))
         if measured is not None:
             agrees = 1 / AGREES < speed / max(measured, 0.1) < AGREES
@@ -88,15 +100,26 @@ class CorrectedBall:
         seen = self.clock[flight.fits[-1]] - self.clock[flight.fits[0]]
         return speed if seen >= LEAST_ALONE_S else None
 
+    def _drawn_speed(self, frame: int) -> float | None:
+        way = self.path(frame)
+        if len(way) < 6:  # noqa: PLR2004
+            return None
+        # The first pictures may still belong to the hand.
+        (start, *here), (end, *there) = way[2], way[-1]
+        return float(np.linalg.norm(np.subtract(there, here))) / max(end - start, 1e-3)
+
     def path(self, frame: int) -> list[tuple[float, float, float, float]]:
         """Seconds after a touch and the place of the ball then, for the start of its flight."""
         flight = self.leaving(frame)
-        if flight is None:
-            return []
-        last = min(flight.last, flight.first + round(SHOWN_S * self.flight.fps))
+        reach = round(SHOWN_S * self.flight.fps)
+        first, last = (
+            (frame, frame + reach)
+            if flight is None
+            else (flight.first, min(flight.last, flight.first + reach))
+        )
         return [
             ((item - frame) / self.flight.fps, *self.flight.positions[item])
-            for item in range(flight.first, last + 1)
+            for item in range(first, last + 1)
             if item in self.flight.positions
         ]
 
@@ -135,6 +158,7 @@ def correct_ball(
         for frame, label, place in touches
     ]
     flights: list[Flight] = []
+    bounce: Touch | None = None
     for index, (start, stop, camera) in enumerate(flight.cameras):
         fitted = fit_flights(
             camera,
@@ -149,16 +173,22 @@ def correct_ball(
             positions.pop(frame, None)
         positions.update(fitted.positions)
         flights.extend(fitted.flights)
+        bounce = fitted.bounce or bounce
         if fitted.clock is not None and fitted.camera is not None:
             clock[start:stop] = fitted.clock.times[start:stop]
             cameras[index] = (start, stop, fitted.camera)
     moving = keep_moving(
         positions, cameras, balls, played, flights=flights, frames=frames, fps=flight.fps
     )
+    places = moving.positions
+    if bounce is not None and bounce.place is not None and bounce.frame in places:
+        places = meet(places, bounce.frame, (bounce.place[1], bounce.place[0], BALL_RADIUS_M))
     corrected = replace(
         flight,
-        positions=moving.positions,
+        positions=places,
         cameras=tuple(cameras),
         metadata={**flight.metadata, "correction": "flights_v2"},
     )
-    return CorrectedBall(corrected, tuple(flights), clock, balls, moving.calculated)
+    return CorrectedBall(
+        corrected, tuple(flights), clock, balls, moving.calculated, bounce and bounce.frame
+    )

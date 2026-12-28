@@ -122,6 +122,12 @@ hall are dropped (`match_ball.py`), repeated and missing pictures of the film ge
 the pictures, to the players and to the floor (`flight_fit.py`). Hidden stretches are filled from it,
 and the speeds of serves and attacks come from the same flights.
 
+Where no picture shows the ball it goes on by the laws of a flight (`ball_physics.py`): a hole
+between two known places is closed by the only throw that leads from one to the other, after the last
+touch the ball falls, jumps, is stopped by the net and rolls, and before the serve it is in the hand
+of the server. `ball_trajectory_3d.calculated` lists these stretches; in the picture such places have
+the confidence 0. They are for drawing and are no observation.
+
 ## Rally scan
 
 A scan remembers what it saw of each media piece, so a capture that is followed live is looked at

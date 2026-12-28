@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
@@ -38,6 +39,10 @@ _SCAN_SIZE = (96, 54)
 _CUT_DEBOUNCE_SECONDS = 5 / 60
 _STRONG_CHANGE, _MODERATE_CHANGE = 26, 18
 _COLOR_SHIFT, _LARGE_COLOR_SHIFT = 0.30, 0.50
+_REPEAT_SIZE, _NOISE, _REPEATED_SHARE, _MOST_SHOWN = (640, 360), 12, 0.0015, 3
+"""In 1,700 pictures of a broadcast a repeated one changed at most 165 of these pixels, any other at
+least 1,192. A still picture is looked at again after this many frames."""
+_LEAST_RATE_FOR_REPEATS = 45.0
 _LOW_CORRELATION = 0.30
 _HALF_RATE = 30.0
 _RESIZERS = 3
@@ -136,6 +141,39 @@ def _is_cut(previous: Image, current: Image) -> bool:
     other = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
     correlation = cv2.matchTemplate(gray, other, cv2.TM_CCOEFF_NORMED)[0, 0]
     return distance > _COLOR_SHIFT or float(correlation) < _LOW_CORRELATION
+
+
+def _repeats(picture: Image, before: Image) -> bool:
+    changed = cv2.absdiff(picture, before) > _NOISE
+    return int(np.count_nonzero(changed)) <= _REPEATED_SHARE * changed.size
+
+
+def once(images: Iterable[Image], shown: list[int]) -> Iterator[Image]:
+    """Yield every picture once and write down for how many frames it is shown.
+
+    A film that was brought from 50 to 60 pictures a second shows every sixth frame twice. The
+    second says nothing new, but costs as much as any other.
+    """
+    waiting: Image | None = None
+    small: Image | None = None
+    count = 0
+    for image in images:
+        now = cast(
+            "Image",
+            cv2.cvtColor(
+                cv2.resize(image, _REPEAT_SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY
+            ),
+        )
+        if small is not None and count < _MOST_SHOWN and _repeats(now, small):
+            count += 1
+            continue
+        if waiting is not None:
+            shown.append(count)
+            yield waiting
+        waiting, small, count = image, now, 1
+    if waiting is not None:
+        shown.append(count)
+        yield waiting
 
 
 def _batches(images: Iterable[Image], fps: float, size: int) -> Iterator[tuple[int, list[Image]]]:
@@ -287,6 +325,10 @@ class PerframeRunner:
         stride = 2 if math.isclose(fps, _HALF_RATE, abs_tol=1.0) else 1
         number = 1
         prior_shot = None
+        shown: list[int] = []
+        passed = 0
+        if fps >= _LEAST_RATE_FOR_REPEATS:
+            images = once(images, shown)
 
         def prepare(image: Image) -> Any:  # noqa: ANN401
             return prepare_image(pil.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)))
@@ -304,15 +346,18 @@ class PerframeRunner:
                     stream.reset()
                     prior_shot = shot
                 prepared = [item.result() for item in waiting]
+                times = shown[passed : passed + len(prepared)] or [1] * len(prepared)
+                passed += len(prepared)
                 yield from self._infer(
                     prepared,
                     shot=shot,
                     number=number,
+                    times=times,
                     stride=stride,
                     stream=stream,
                     on_masks=on_masks,
                 )
-                number += len(prepared)
+                number += sum(times)
 
     def _step(
         self,
@@ -341,17 +386,18 @@ class PerframeRunner:
         *,
         shot: int,
         number: int,
+        times: list[int],
         stride: int,
         stream: Any,  # noqa: ANN401
         on_masks: MaskCallback | None,
     ) -> Iterator[Row]:
-        """Run one batch and yield its rows, numbered from `number`."""
+        """Run one batch and yield a row for every frame its pictures are shown in."""
         predictor = self._module()[0]
         values, masks = _MODEL_THREAD.submit(
             self._step, prepared, stride=stride, stream=stream, wants_masks=on_masks is not None
         ).result()
         if masks is not None and on_masks is not None:
-            on_masks(number, masks)
+            on_masks(number, {key: np.repeat(value, times, axis=0) for key, value in masks.items()})
         for index, (_, size) in enumerate(prepared):
             data = {key: value[index] for key, value in values.items()}
             row = predictor.record(data, number, size)
@@ -362,3 +408,6 @@ class PerframeRunner:
             row["shot"] = shot
             yield row
             number += 1
+            for _ in range(times[index] - 1):
+                yield {**deepcopy(row), "frame": number}
+                number += 1

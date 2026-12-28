@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
-from math import hypot, inf
+from math import dist, hypot, inf
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -70,6 +70,8 @@ from .touch_signs import TouchSigns
 
 ProgressReporter = Callable[[float, str], None]
 COURT_SIDE_DEADBAND = 0.04
+SAME_BALL = 0.1
+"""Share of the width of the picture: two sightings this close in a few frames are one ball."""
 MIN_COURT_SIDE_OBSERVATIONS = 5
 MIN_COURT_SIDE_SHARE = 0.65
 
@@ -282,8 +284,18 @@ class AnalysisPipeline:
                 else self.provider.infer(clip_path, job, reporter, court=court)
             )
         model_end = perf_counter()
-        inferred = self._with_match_ball(inferred)
         source_last_frame = inferred.frame_count - 1
+        inferred = self._with_match_ball(
+            inferred,
+            [
+                self._map_frame(
+                    int(point.clip_frame_index),
+                    int(job.clip.video.total_frames) - 1,
+                    inferred.frame_count,
+                )
+                for point in job.key_points
+            ],
+        )
         destination_frames = int(job.clip.video.total_frames)
         if destination_frames < 1:
             msg = "canonical clip must contain at least one frame"
@@ -1287,8 +1299,11 @@ class AnalysisPipeline:
             return ()
 
     @staticmethod
-    def _with_match_ball(inferred: InferenceResult) -> InferenceResult:
-        """Forget the other balls of the hall before anything is concluded from them."""
+    def _with_match_ball(inferred: InferenceResult, marked: Sequence[int] = ()) -> InferenceResult:
+        """Forget the other balls of the hall before anything is concluded from them.
+
+        Where a person marked a touch the ball seen at that moment is the ball that was touched.
+        """
         width, height = inferred.frame_width, inferred.frame_height
         places = {
             frame: (ball.frame_pos[0] * width, ball.frame_pos[1] * height)
@@ -1297,8 +1312,15 @@ class AnalysisPipeline:
         }
         weights = {frame: ball.confidence or 0.5 for frame, ball in inferred.balls.items()}
         cuts = [start for start in inferred.metadata.get("shot_starts", ()) if start > 0]
-        kept = match_ball(places, weights, size=width, cuts=cuts)
-        return replace(inferred, balls={frame: inferred.balls[frame] for frame in kept})
+        kept = set(match_ball(places, weights, size=width, cuts=cuts))
+        for anchor in marked:
+            beside = [frame for frame in range(anchor - 3, anchor + 4) if frame in places]
+            touched = min(beside, key=lambda frame: abs(frame - anchor), default=None)
+            if touched is not None and touched not in kept:
+                here = places[touched]
+                kept.difference_update(beside)
+                kept.update(f for f in beside if dist(places[f], here) <= SAME_BALL * width)
+        return replace(inferred, balls={frame: inferred.balls[frame] for frame in sorted(kept)})
 
     def _lift_ball(
         self, clip_path: Path, inferred: InferenceResult, hits: list[Hit]

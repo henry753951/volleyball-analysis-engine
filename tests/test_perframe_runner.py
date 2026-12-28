@@ -15,7 +15,7 @@ import pytest
 
 from volleyball_analysis_engine import perframe_runner
 from volleyball_analysis_engine.background_reader import BackgroundReader
-from volleyball_analysis_engine.perframe_runner import Image, Masks, PerframeRunner, Row
+from volleyball_analysis_engine.perframe_runner import Image, Masks, PerframeRunner, Row, once
 
 
 def test_validation_does_not_load_weights(tmp_path: Path) -> None:
@@ -197,3 +197,17 @@ def test_only_full_batches_run_compiled() -> None:
     assert forward([full, np.zeros(1)]) == "compiled"
     assert forward(np.zeros(3)) == "plain"
     torch.compile.assert_called_once_with(plain, dynamic=False)
+
+
+def test_a_repeated_picture_is_looked_at_once() -> None:
+    """The copies are only counted; a still film is looked at again now and then."""
+    pictures = [np.zeros((360, 640, 3), np.uint8) for _ in range(3)]
+    pictures[1][100:200, 100:200] = 200
+    pictures[2][100:200, 300:400] = 200
+    shown: list[int] = []
+    film = [pictures[0], pictures[1], pictures[1], pictures[2]]
+    assert len(list(once(film, shown))) == 3
+    assert shown == [1, 2, 1]
+    shown.clear()
+    assert len(list(once([pictures[0]] * 7, shown))) == 3
+    assert shown == [3, 3, 1]

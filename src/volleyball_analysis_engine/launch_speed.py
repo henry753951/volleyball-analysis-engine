@@ -32,6 +32,9 @@ STEP_S = 0.01
 ENOUGH_S = 0.1
 # No ball leaves the hand this much faster than it gets to the next player on average.
 MOST_OVER_AVERAGE = 1.6
+# The air only brakes it, so it cannot arrive sooner than it left the hand: a slower stretch is
+# the ball that still falls towards the hand.
+LEAST_OF_AVERAGE = 0.8
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,16 +149,17 @@ def launch_speed(
         first /= np.linalg.norm(first)
         sights[frame] = (first, np.cross(ray, first), float(intrinsic[0, 0]))
     least = max(4, round(LEAST_FRAMES_S * fps))
-    limit = FASTEST_MPS
+    slowest, limit = 0.0, FASTEST_MPS
     if end is not None and end[0] > anchor:
         way = float(np.linalg.norm(np.subtract(end[1].point, start.point)))
-        limit = MOST_OVER_AVERAGE * way * fps / (end[0] - anchor)
+        average = way * fps / (end[0] - anchor)
+        slowest, limit = LEAST_OF_AVERAGE * average, MOST_OVER_AVERAGE * average
     found: list[Launch] = []
     for first_frame in sorted(sights):
         if first_frame > anchor + round(LATEST_S * fps):
             break
         launch = _longest(camera, sights, first_frame, least, fps=fps, start=start, end=end)
-        if launch is not None and launch.speed_mps <= limit:
+        if launch is not None and slowest <= launch.speed_mps <= limit:
             found.append(launch)
     long = [item for item in found if (item.frames[-1] - item.frames[0]) / fps >= ENOUGH_S]
     # The first frames after the hand are the fastest: what comes later is the same flight.

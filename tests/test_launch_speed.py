@@ -83,3 +83,20 @@ def test_a_tip_stays_slow_even_when_the_ball_jitters_in_the_picture() -> None:
     )
     assert found is not None
     assert found.speed_mps * 3.6 < 36
+
+
+@pytest.mark.parametrize("hit", [64, 66])
+def test_the_ball_that_falls_towards_the_hand_is_not_the_launch(hit: int) -> None:
+    # The touch was marked a little early, and the ball is lost soon after the hit.
+    speed = np.asarray([-1.0, 22.0, -4.0])
+    seen = {frame: ball for frame, ball in film(speed, hit, 1.5).items() if frame < hit + 5}
+    found = launch_speed(
+        camera(),
+        seen,
+        60,
+        fps=FPS,
+        start=Place((3.0, 7.6, 2.8), (0.6, 0.6, 0.35)),
+        end=(hit + 18, Place((2.7, 14.2, 0.9), (1.0, 1.0, 0.7))),
+    )
+    assert found is not None
+    assert found.speed_mps == pytest.approx(np.linalg.norm(speed), rel=0.13)

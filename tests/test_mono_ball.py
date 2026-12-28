@@ -145,3 +145,16 @@ def test_cuts_reset_camera_and_preserve_absolute_frame_numbers(
     assert flight.near(9) is None
     assert flight.near(10) == (3.0, 4.0, 2.0)
     assert flight.speed_after(9) is None
+
+
+def test_tells_where_the_ball_comes_down() -> None:
+    def height(frame: int) -> float:
+        fall = 0.5 + 2.4 * (1 - (frame / 40) ** 2)
+        return fall if frame <= 40 else 0.5 + 0.05 * (frame - 40)
+
+    path = {frame: (12.0 + 0.1 * frame, 4.0, height(frame)) for frame in range(70)}
+    assert BallFlight(path, 60.0).lands_after(0) == 40
+    # It disappears before it is down.
+    assert BallFlight({at: path[at] for at in range(35)}, 60.0).lands_after(0) is None
+    # The film cuts to another camera on the way.
+    assert BallFlight(path, 60.0, {"shot_starts": [20]}).lands_after(0) is None

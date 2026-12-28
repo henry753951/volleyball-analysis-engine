@@ -61,6 +61,12 @@ FLIGHT_SPREAD = 0.08
 WELL_POSED = 0.05
 CONTACT_SIDEWAYS_M = 1.0
 SCALE_RANGE = (0.7, 1.3)
+LEAVES_HAND_SECONDS = 0.07
+LONGEST_FALL_SECONDS = 3.5
+BOUNCE_SECONDS = 0.12
+BOUNCE_M = 0.12
+FLOOR_M = 0.35
+NEAR_FLOOR_M = 0.9
 SPEED_SECONDS = 0.12
 
 
@@ -99,6 +105,27 @@ class BallFlight:
             for candidate in (frame - step, frame + step):
                 if candidate in self.positions and self._same_shot(frame, candidate):
                     return self.positions[candidate]
+        return None
+
+    def lands_after(self, frame: int) -> int | None:
+        """Find the frame at which the ball comes down for good after its last touch."""
+        beside = max(1, round(BOUNCE_SECONDS * self.fps))
+        first = frame + max(2, round(LEAVES_HAND_SECONDS * self.fps))
+        for at in range(first, frame + round(LONGEST_FALL_SECONDS * self.fps)):
+            place, later = self.positions.get(at), self.positions.get(at + beside)
+            if place is None:
+                continue
+            if not self._same_shot(frame, at):
+                return None
+            around = [
+                self.positions[near][2]
+                for near in range(at - beside, at + beside + 1)
+                if near in self.positions
+            ]
+            lowest = place[2] <= min(around)
+            bounces = later is not None and later[2] > place[2] + BOUNCE_M
+            if lowest and (place[2] <= FLOOR_M or (place[2] <= NEAR_FLOOR_M and bounces)):
+                return at
         return None
 
     def speed_after(self, frame: int) -> float | None:

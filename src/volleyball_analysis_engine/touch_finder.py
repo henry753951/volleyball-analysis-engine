@@ -1,220 +1,183 @@
-"""Find touches of the ball from several weak signs that rarely fail together.
+"""Find the touches of a rally from many weak signs and from the order of a rally.
 
-The flight of the ball breaks at a touch, but the hands hide it there and a hard attack leaves few
-samples behind. The perception model also says what the ball is doing, and that answer changes at a
-touch. Either sign proposes a moment; how near a hand was, whether somebody played the ball and how
-sharply it turned decide.
+No single sign is enough: the hands hide the ball at a touch, a hard attack leaves few samples
+behind, and the block follows the attack within a few frames. A small model reads the signs around
+every frame and says how likely each kind of touch is there. Then the whole rally is read at once:
+the best sequence starts with a serve, a block follows an attack, and nothing follows the ball on
+the floor.
 """
 
 from __future__ import annotations
 
-from collections import Counter
+import json
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from itertools import pairwise
-from math import exp, hypot
+from dataclasses import dataclass
+from functools import cache
+from importlib.resources import files
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
-from .association import hand_distance
-from .contact_detection import ContactProposal
-from .records import ActionObservation, BallObservation, PersonPoseObservation
+from .touch_signs import TouchSigns
 
-PHASE_WINDOW_SECONDS = 0.12
-PHASE_HOLD_SECONDS = 0.08
-SAME_TOUCH_SECONDS = 0.16
-NEAR_SECONDS = 0.07
-ACTION_SECONDS = 0.1
-TURN_SECONDS = (0.03, 0.14)
-SPACING_SECONDS = 0.2
-SNAP_SECONDS = 0.1
-FAR_HAND = 1.5
-REACHING = 1.0
-FASTEST_TURN = 4.0
-IN_PLAY = frozenset(
-    {
-        ("dead", "serve"),
-        ("serve", "receive"),
-        ("serve", "set"),
-        ("receive", "set"),
-        ("receive", "spike"),
-        ("set", "spike"),
-        ("spike", "receive"),
-        ("spike", "block"),
-        ("spike", "set"),
-        ("block", "receive"),
-        ("block", "set"),
-        ("block", "spike"),
-    }
-)
-"""Changes that follow the order of a rally. Any other change is mostly a flicker."""
-HANDS_ON = frozenset({"serving", "digging", "setting", "spiking", "blocking"})
-# Logistic regression on 845 hand-marked touches of 128 rallies; see `scripts/fit_touches.py`.
-WEIGHTS = (-3.693, 2.574, 0.448, 1.69, 0.985, -1.418, 1.836, 0.456)
-THRESHOLD = 0.38
+Array = NDArray[np.float64]
+KINDS = ("none", "serve", "spike", "block", "other", "floor")
+"""``other`` is a reception, a dig or a set; ``floor`` is the ball that lands."""
+NONE, SERVE, SPIKE, BLOCK, OTHER, FLOOR = range(len(KINDS))
+WEIGHTS = "touch_weights.json"
+CLIP = 5.0
+MARK_SECONDS = 0.03
+"""Spread of a marked moment in the training data; a sure touch fills this much time."""
+SPREAD_SECONDS = MARK_SECONDS * 2.5
+REACH_SECONDS = 0.06
+PEAK_SECONDS = 0.05
+LEAST_CHANCE = 0.08
+SUREST = 0.985
+SPACING_SECONDS = 0.22
+CLOSE_SECONDS = {
+    (SPIKE, BLOCK): 0.025,
+    (SPIKE, FLOOR): 0.1,
+    (BLOCK, FLOOR): 0.1,
+    (BLOCK, OTHER): 0.12,
+    (SPIKE, OTHER): 0.15,
+}
+"""Least time between two touches where it is shorter than usual."""
 
 
-def phase_changes(phases: Mapping[int, str], count: int, fps: float) -> list[tuple[int, str, str]]:
-    """Frames at which the state of the ball changes and stays so for a moment."""
-    half = max(1, round(PHASE_WINDOW_SECONDS * fps / 2))
-    runs: list[tuple[str, int, int]] = []
-    for frame in range(count):
-        votes = Counter(
-            phases[near] for near in range(frame - half, frame + half + 1) if near in phases
-        )
-        if not votes:
-            continue
-        name = votes.most_common(1)[0][0]
-        if runs and runs[-1][0] == name:
-            runs[-1] = (name, runs[-1][1], frame)
-        else:
-            runs.append((name, frame, frame))
-    hold = max(1, round(PHASE_HOLD_SECONDS * fps))
-    kept: list[tuple[str, int, int]] = []
-    for name, first, last in runs:
-        if last - first + 1 < hold:
-            continue
-        if kept and kept[-1][0] == name:
-            kept[-1] = (name, kept[-1][1], last)
-        else:
-            kept.append((name, first, last))
-    return [(b[1], a[0], b[0]) for a, b in pairwise(kept)]
+@dataclass(frozen=True, slots=True)
+class FoundTouch:
+    """One touch, what kind it is and how likely."""
+
+    frame_index: int
+    kind: str
+    confidence: float
 
 
-class TouchFinder:
-    """Judges moments of one clip."""
+@dataclass(frozen=True, slots=True)
+class TouchModel:
+    """Weights fitted by `scripts/fit_touches.py`."""
 
-    def __init__(
-        self,
-        balls: Mapping[int, BallObservation],
-        poses: Mapping[int, Sequence[PersonPoseObservation]],
-        actions: Mapping[tuple[int, int], ActionObservation],
-        *,
-        fps: float,
-        aspect_ratio: float,
-    ) -> None:
-        """Keep the observations; every moment is measured when it is asked for."""
-        self.balls, self.poses, self.actions = balls, poses, actions
-        self.fps, self.aspect = fps, aspect_ratio
-        self.points = {
-            frame: np.array([ball.frame_pos[0] * aspect_ratio, ball.frame_pos[1]])
-            for frame, ball in balls.items()
-        }
+    names: tuple[str, ...]
+    mean: Array
+    scale: Array
+    networks: tuple[tuple[tuple[Array, Array], ...], ...]
+    order: Array
+    """How much more often a kind follows another one than by chance, as a logarithm. The last
+    column is the end of the rally, and the row of ``none`` is its start."""
+    bias: Array
+    order_weight: float
 
-    def _frames(self, seconds: float) -> int:
-        return max(1, round(seconds * self.fps))
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> TouchModel:
+        """Read what the fitting script wrote."""
 
-    def hands(self, frame: int) -> dict[int, float]:
-        """Nearest approach of every player's hand around a moment, in box heights."""
-        near: dict[int, float] = {}
-        reach = self._frames(NEAR_SECONDS)
-        for at in range(frame - reach, frame + reach + 1):
-            ball = self.balls.get(at)
-            if ball is None:
-                continue
-            for pose in self.poses.get(at, ()):
-                found = hand_distance(ball, pose, self.aspect)
-                if found is not None:
-                    near[pose.track_id] = min(near.get(pose.track_id, FAR_HAND), found[0])
-        return near
+        def array(values: Sequence[Any]) -> Array:
+            return np.asarray(values, dtype=np.float64)
 
-    def turn(self, frame: int) -> float:
-        """Change of the velocity of the ball in frame heights per second."""
-        near, far = (self._frames(seconds) for seconds in TURN_SECONDS)
-
-        def velocity(first: int, last: int) -> np.ndarray | None:
-            frames = [at for at in range(first, last + 1) if at in self.points]
-            if len(frames) < 3:  # noqa: PLR2004
-                return None
-            times = np.asarray(frames, float) / self.fps
-            centred = times - times.mean()
-            places = np.asarray([self.points[at] for at in frames])
-            return centred @ places / (centred @ centred)
-
-        before, after = velocity(frame - far, frame - near), velocity(frame + near, frame + far)
-        if before is None or after is None:
-            return 0.0
-        return min(FASTEST_TURN, hypot(*(after - before)))
-
-    def features(self, frame: int, flight: float, change: tuple[str, str] | None) -> list[float]:
-        """Signs of a touch at this moment."""
-        near = self.hands(frame)
-        reach = self._frames(ACTION_SECONDS)
-        span = range(frame - reach, frame + reach + 1)
-        playing = max(
-            (
-                sum(
-                    (seen := self.actions.get((at, track))) is not None and seen.label in HANDS_ON
-                    for at in span
-                )
-                / len(span)
-                for track, distance in near.items()
-                if distance <= REACHING
+        return cls(
+            tuple(data["names"]),
+            array(data["mean"]),
+            array(data["scale"]),
+            tuple(
+                tuple((array(layer["weights"]), array(layer["bias"])) for layer in network)
+                for network in data["networks"]
             ),
-            default=0.0,
+            array(data["order"]),
+            array(data["bias"]),
+            float(data["order_weight"]),
         )
-        return [
-            1.0,
-            flight,
-            float(flight > 0),
-            float(change in IN_PLAY),
-            float(change is not None and change not in IN_PLAY),
-            min(near.values(), default=FAR_HAND),
-            playing,
-            self.turn(frame),
-        ]
 
-    def moments(
-        self, flights: Sequence[ContactProposal], changes: Sequence[tuple[int, str, str]]
-    ) -> list[tuple[ContactProposal, list[float]]]:
-        """Every proposed moment once, with its signs."""
-        same = self._frames(SAME_TOUCH_SECONDS)
-        left = list(changes)
-        found: list[tuple[ContactProposal, list[float]]] = []
-        for proposal in flights:
-            beside = min(left, key=lambda c: abs(c[0] - proposal.frame_index), default=None)
-            if beside is not None and abs(beside[0] - proposal.frame_index) <= same:
-                left.remove(beside)
-            else:
-                beside = None
-            signs = self.features(
-                proposal.frame_index, proposal.confidence, None if beside is None else beside[1:]
-            )
-            found.append((proposal, signs))
-        for frame, before, after in left:
-            at = self._snapped(frame)
-            turn = self.turn(at)
-            proposal = ContactProposal(at, 0.0, 0.0, turn, 0.0, 0.0, 0.0)
-            found.append((proposal, self.features(at, 0.0, (before, after))))
-        return found
-
-    def _snapped(self, frame: int) -> int:
-        """Move to the turn of the ball; its state changes a few frames beside the touch."""
-        reach = self._frames(SNAP_SECONDS)
-
-        def rank(at: int) -> float:
-            return self.turn(at) - min(self.hands(at).values(), default=FAR_HAND)
-
-        return max(range(max(0, frame - reach), frame + reach + 1, 2), key=rank)
-
-    def find(
-        self, flights: Sequence[ContactProposal], changes: Sequence[tuple[int, str, str]]
-    ) -> list[ContactProposal]:
-        """Keep the moments that are more likely a touch than not, the surest of close ones."""
-        scored = [
-            (replace(proposal, confidence=likelihood(signs)), signs)
-            for proposal, signs in self.moments(flights, changes)
-        ]
-        spacing = SPACING_SECONDS * self.fps
-        chosen: list[ContactProposal] = []
-        for proposal, _ in sorted(scored, key=lambda item: -item[0].confidence):
-            if proposal.confidence < THRESHOLD:
-                break
-            if all(abs(proposal.frame_index - other.frame_index) > spacing for other in chosen):
-                chosen.append(proposal)
-        return sorted(chosen, key=lambda item: item.frame_index)
+    def chances(self, signs: Array) -> Array:
+        """Chance of every kind at each row, averaged over the networks."""
+        scaled = np.clip((signs - self.mean) / self.scale, -CLIP, CLIP)
+        total = np.zeros((len(signs), len(KINDS)))
+        for network in self.networks:
+            values = scaled
+            for index, (weights, bias) in enumerate(network):
+                values = (np.tanh(values) if index else values) @ weights + bias
+            values = np.exp(values - values.max(axis=1, keepdims=True))
+            total += values / values.sum(axis=1, keepdims=True)
+        return total / len(self.networks)
 
 
-def likelihood(signs: Sequence[float], weights: Sequence[float] = WEIGHTS) -> float:
-    """Probability that a moment with these signs is a touch."""
-    return 1.0 / (1.0 + exp(-sum(a * b for a, b in zip(signs, weights, strict=True))))
+@cache
+def touch_model() -> TouchModel:
+    """Load the weights that ship with the engine."""
+    text = files(__package__).joinpath(WEIGHTS).read_text(encoding="utf-8")
+    return TouchModel.from_json(json.loads(text))
+
+
+def _candidates(chances: Array, fps: float) -> list[tuple[int, int, float]]:
+    """Give the frame, kind and chance of every moment at which some kind is likeliest."""
+    count, reach = len(chances), max(1, round(REACH_SECONDS * fps))
+    beside = max(1, round(PEAK_SECONDS * fps))
+    total = np.concatenate([np.zeros((1, len(KINDS))), np.cumsum(chances, axis=0)])
+    frames = np.arange(count)
+    inside = total[np.minimum(frames + reach + 1, count)] - total[np.maximum(frames - reach, 0)]
+    amount = np.minimum(inside / (SPREAD_SECONDS * fps), SUREST)
+    found: list[tuple[int, int, float]] = []
+    for kind in range(SERVE, len(KINDS)):
+        height = chances[:, kind] + 1e-3 * amount[:, kind]
+        found.extend(
+            (frame, kind, float(amount[frame, kind]))
+            for frame in np.flatnonzero(amount[:, kind] > LEAST_CHANCE).tolist()
+            if height[frame] >= height[max(0, frame - beside) : frame + beside + 1].max()
+        )
+    return sorted(found)
+
+
+def best_sequence(
+    chances: Array, fps: float, *, order: Array, bias: Array, order_weight: float
+) -> list[FoundTouch]:
+    """Choose the touches that together are likeliest, the ball on the floor left out."""
+    moments = _candidates(chances, fps)
+    follows = order_weight * order
+    best: list[float] = []
+    before: list[int] = []
+    for frame, kind, chance in moments:
+        value, source = follows[NONE, kind], -1
+        # A serve opens the rally, so nothing may come before it.
+        for index, (earlier, previous, _) in enumerate(moments[: len(best)]):
+            if kind == SERVE or previous == FLOOR:
+                continue
+            spacing = CLOSE_SECONDS.get((previous, kind), SPACING_SECONDS)
+            joined = best[index] + follows[previous, kind]
+            if (frame - earlier) / fps >= spacing and joined > value:
+                value, source = joined, index
+        best.append(value + float(np.log(chance / (1 - chance))) - bias[kind])
+        before.append(source)
+    ends = [value + follows[item[1], -1] / 2 for value, item in zip(best, moments, strict=True)]
+    if not ends or max(ends) < 0:
+        return []
+    chosen: list[FoundTouch] = []
+    index = int(np.argmax(ends))
+    while index >= 0:
+        frame, kind, chance = moments[index]
+        if kind != FLOOR:
+            chosen.append(FoundTouch(frame, KINDS[kind], chance))
+        index = before[index]
+    return chosen[::-1]
+
+
+def find_touches(
+    signs: TouchSigns,
+    *,
+    first: int = 0,
+    last: int | None = None,
+    model: TouchModel | None = None,
+) -> list[FoundTouch]:
+    """Find the touches between two frames of a clip."""
+    model = model or touch_model()
+    table = signs.table()
+    if tuple(signs.names) != model.names:
+        message = "the touch weights were fitted on other signs; run scripts/fit_touches.py"
+        raise ValueError(message)
+    found = best_sequence(
+        model.chances(table)[first : None if last is None else last + 1],
+        signs.fps,
+        order=model.order,
+        bias=model.bias,
+        order_weight=model.order_weight,
+    )
+    return [FoundTouch(item.frame_index + first, item.kind, item.confidence) for item in found]

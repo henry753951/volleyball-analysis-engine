@@ -88,6 +88,10 @@ overhead touch after a set that does not send the ball up is an attack. A slow b
 every hand bounced off the floor or the net, and bouncing or tossing before the serve is ignored.
 Blocks are still often reported as sets.
 
+Without marks the touches are found first: a small model (`touch_signs.py`, `touch_finder.py`) reads
+the ball, the hands and the actions around every frame, and the likeliest sequence for a whole rally
+is kept. `scripts/fit_touches.py` fits it. A ball that lands is recognized and not reported as a touch.
+
 ## Positions of jumping players
 
 A picture point becomes a court position by assuming that it lies on the floor, so a jumping

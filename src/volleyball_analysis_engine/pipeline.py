@@ -61,7 +61,8 @@ from .records import (
     PersonPoseObservation,
     PlayerObservation,
 )
-from .touch_finder import TouchFinder, phase_changes
+from .touch_finder import FoundTouch, find_touches
+from .touch_signs import TouchSigns
 
 ProgressReporter = Callable[[float, str], None]
 COURT_SIDE_DEADBAND = 0.04
@@ -139,6 +140,8 @@ class _EventSpec:
     detection_confidence: float | None
     point: KeyPointInput | None
     detection: dict[str, str | float] | None
+    kind: str | None = None
+    """What the touch finder saw: serve, spike, block or other."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,9 +703,23 @@ class AnalysisPipeline:
             for point in job.key_points
         ]
         first_anchor, last_anchor = self._rally_span(job)
-        finder = (
-            TouchFinder(balls, poses, actions, fps=fps, aspect_ratio=frame_width / frame_height)
-            if phases
+        found = (
+            find_touches(
+                TouchSigns(
+                    balls=balls,
+                    players=players,
+                    poses=poses,
+                    actions=actions,
+                    phases=phases,
+                    groups=groups or {},
+                    count=total_frames,
+                    fps=fps,
+                    aspect_ratio=frame_width / frame_height,
+                ),
+                first=first_anchor,
+                last=last_anchor,
+            )
+            if phases and not human_specs
             else None
         )
         proposal_specs = (
@@ -715,8 +732,7 @@ class AnalysisPipeline:
                 last_anchor,
                 fps=fps,
                 aspect_ratio=frame_width / frame_height,
-                finder=finder,
-                changes=phase_changes(phases or {}, total_frames, fps),
+                found=found,
             )
         )
         human_anchors = sorted(spec.anchor for spec in human_specs)
@@ -762,9 +778,9 @@ class AnalysisPipeline:
             # The ball also turns when it hits the floor, the net or a bystander. Somebody next to
             # it only counts as the hitter when the model saw them play the ball.
             plays_ball = action is not None and action.label in BALL_ACTIONS
-            validated = (
+            validated = spec.kind is not None or (
                 actor is not None
-                and (plays_ball or not actions or finder is not None)
+                and (plays_ball or not actions)
                 and is_touch(motion_at(spec.anchor, association), association.hand_distance)
             )
             if validated and association.player is not None:
@@ -789,13 +805,15 @@ class AnalysisPipeline:
                     "detection": spec.detection,
                 }
             )
-        validated_proposals = [spec for spec in proposal_specs if spec.key_point_id in toucher]
+        validated_proposals = [
+            spec for spec in proposal_specs if spec.kind is not None or spec.key_point_id in toucher
+        ]
         # An explicit contact list is an operator override. Boundary-only jobs
         # receive physics proposals; jobs carrying any preserved/manual contact
         # keep that exact sequence and do not silently add new AI contacts.
         specs = human_specs or validated_proposals
         specs.sort(key=lambda item: (item.anchor, item.anchor_origin != "human_anchor"))
-        if not human_specs:
+        if not human_specs and found is None:
             touches = [(spec.anchor / fps, toucher[spec.key_point_id]) for spec in specs]
             specs = specs[first_touch_in_play(touches) :]
         reader = (
@@ -812,7 +830,7 @@ class AnalysisPipeline:
             if phases
             else None
         )
-        if reader is not None and not human_specs:
+        if reader is not None and found is not None:
             specs = self._with_serve(job, reader, specs, first_anchor, fps=fps)
         attacks = [] if reader is None else reader.read([spec.anchor for spec in specs])
         served_at: int | None = None
@@ -823,7 +841,11 @@ class AnalysisPipeline:
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
             next_anchor = specs[index + 1].anchor if index + 1 < len(specs) else total_frames
             opens_rally = index == 0 and bool(job.boundaries)
-            attack = bool(index and attacks and attacks[index].chance > ATTACK_THRESHOLD)
+            attack = bool(index and attacks) and (
+                attacks[index].chance > ATTACK_THRESHOLD
+                if spec.kind is None
+                else spec.kind == "spike"
+            )
             server = reader.server(anchor) if reader is not None and opens_rally else None
             hitter = attacks[index].attacker if attack else server
             association = associate_hit(
@@ -877,8 +899,9 @@ class AnalysisPipeline:
                         motion_at(anchor, association),
                         association,
                         opens_rally=opens_rally,
-                        serves=server is not None,
+                        serves=server is not None or (opens_rally and spec.kind == "serve"),
                         attack=attack if attacks else None,
+                        blocks=None if spec.kind is None else spec.kind == "block",
                         receives_serve=served_at is not None
                         and index == 1
                         and anchor - served_at <= RECEPTION_SECONDS * fps,
@@ -967,6 +990,8 @@ class AnalysisPipeline:
         """Add the serve when the hands of the server were too far from the ball to be seen."""
         if not specs:
             return []
+        if specs[0].kind == "serve":
+            return list(specs)
         frame = reader.serve_before(start, specs[0].anchor - round(SERVE_APART_S * fps))
         if frame is None:
             return list(specs)
@@ -976,6 +1001,7 @@ class AnalysisPipeline:
             anchor=frame,
             key_point_id=str(uuid5(NAMESPACE_URL, name)),
             detection={"method": "ball_state_serve_v1"},
+            kind="serve",
         )
         return [serve, *specs]
 
@@ -997,10 +1023,37 @@ class AnalysisPipeline:
         *,
         fps: float,
         aspect_ratio: float,
-        finder: TouchFinder | None = None,
-        changes: Sequence[tuple[int, str, str]] = (),
+        found: Sequence[FoundTouch] | None = None,
     ) -> list[_EventSpec]:
-        """Turn every break of the ball's flight into a contact that still needs a hitter."""
+        """Take the touches that were found, or else every break of the ball's flight."""
+
+        def spec(
+            frame: int, confidence: float, detection: dict[str, str | float], kind: str | None
+        ) -> _EventSpec:
+            name = f"volleyball-contact:{job.rally_submission_id}:{frame}:v2"
+            return _EventSpec(
+                anchor=frame,
+                key_point_id=str(uuid5(NAMESPACE_URL, name)),
+                source_key_point_id=None,
+                anchor_origin="ai_detected",
+                marker_kind="contact",
+                is_terminal=False,
+                detection_confidence=confidence,
+                point=None,
+                detection=detection,
+                kind=kind,
+            )
+
+        if found is not None:
+            return [
+                spec(
+                    touch.frame_index,
+                    touch.confidence,
+                    {"method": "touch_sequence_v1", "kind": touch.kind},
+                    touch.kind,
+                )
+                for touch in found
+            ]
         proposals = detect_flight_contacts(
             balls,
             start_frame=first_anchor,
@@ -1008,35 +1061,19 @@ class AnalysisPipeline:
             fps=fps,
             aspect_ratio=aspect_ratio,
         )
-        method = "piecewise_ball_flight_v3"
-        if finder is not None:
-            method = "flight_state_and_hands_v1"
-            proposals = finder.find(
-                proposals, [item for item in changes if first_anchor < item[0] < last_anchor]
-            )
         return [
-            _EventSpec(
-                anchor=proposal.frame_index,
-                key_point_id=str(
-                    uuid5(
-                        NAMESPACE_URL,
-                        f"volleyball-contact:{job.rally_submission_id}:{proposal.frame_index}:v2",
-                    )
-                ),
-                source_key_point_id=None,
-                anchor_origin="ai_detected",
-                marker_kind="contact",
-                is_terminal=False,
-                detection_confidence=proposal.confidence,
-                point=None,
-                detection={
-                    "method": method,
+            spec(
+                proposal.frame_index,
+                proposal.confidence,
+                {
+                    "method": "piecewise_ball_flight_v3",
                     "direction_change": proposal.direction_change,
                     "acceleration": proposal.acceleration,
                     "speed_ratio": proposal.speed_ratio,
                     "model_improvement": proposal.model_improvement,
                     "prediction_error": proposal.prediction_error,
                 },
+                None,
             )
             for proposal in proposals
         ]
@@ -1074,12 +1111,15 @@ class AnalysisPipeline:
         same_side: bool = False,
         serves: bool = False,
         attack: bool | None = None,
+        blocks: bool | None = None,
     ) -> str:
         """Combine the hitter's action with the ball and the place in the rally."""
         if serves:
             return "serving"
         if attack:
             return "spiking"
+        if blocks:
+            return "blocking"
         court = None if association.player is None else association.player.court_pos
         if opens_rally and is_serve(motion, None if court is None else court[0]):
             return "serving"
@@ -1094,7 +1134,13 @@ class AnalysisPipeline:
             follows_set=follows_set,
             hand_distance=association.hand_distance,
         )
-        return label if attack is None else no_attack(label, motion, previous=previous)
+        if label == "serving" and not opens_rally:
+            # A rally has one serve. Later the same arm is a set or a save, by where the ball goes.
+            label = no_attack("spiking", motion, previous=previous)
+        if attack is None:
+            return label
+        # After an attack a touch that looks like a block is one, unless the whole rally says no.
+        return no_attack(label, motion, previous=None if blocks is False else previous)
 
     @staticmethod
     def contact_action(
@@ -1428,6 +1474,17 @@ class AnalysisPipeline:
                         "confidence": 0.8,
                     }
                 ]
+        if not events:
+            return
+        last = source_frame(int(events[-1]["anchor_frame_index"]))
+        detection = cast("dict[str, Any]", events[-1]["extensions"]).get("detection") or {}
+        floor = flight.lands_after(last)
+        if floor is not None and "ball_3d" in detection:
+            along, across, _ = flight.positions[floor]
+            detection["ball_3d"]["lands"] = {
+                "after_s": round((floor - last) / flight.fps, 2),
+                "court_pos": {"x": round(along / 18, 4), "y": round(across / 9, 4)},
+            }
 
     @staticmethod
     def _build_tracks(frames: list[FrameObservation]) -> list[dict[str, Any]]:

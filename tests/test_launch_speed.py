@@ -100,3 +100,14 @@ def test_the_ball_that_falls_towards_the_hand_is_not_the_launch(hit: int) -> Non
     )
     assert found is not None
     assert found.speed_mps == pytest.approx(np.linalg.norm(speed), rel=0.13)
+
+
+def test_a_few_frames_count_only_with_the_next_touch_to_confirm_them() -> None:
+    speed = np.asarray([2.0, 21.0, -5.0])
+    seen = {frame: ball for frame, ball in film(speed, 60, 1.5).items() if 60 <= frame < 64}
+    start = Place((3.0, 7.6, 2.8), (0.6, 0.6, 0.35))
+    assert launch_speed(camera(), seen, 60, fps=FPS, start=start, end=None) is None
+    end = (78, Place((3.6, 13.4, 0.9), (1.0, 1.0, 0.7)))
+    found = launch_speed(camera(), seen, 60, fps=FPS, start=start, end=end)
+    assert found is not None
+    assert found.speed_mps == pytest.approx(np.linalg.norm(speed), rel=0.15)

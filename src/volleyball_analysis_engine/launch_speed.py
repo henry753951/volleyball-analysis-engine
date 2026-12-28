@@ -9,7 +9,7 @@ it and who touched it next say how deep in the picture the ball flew.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -28,8 +28,15 @@ WORST_RMS_PX = 9.0
 EARLIEST_S, LATEST_S = -0.05, 0.12
 FASTEST_MPS = 36.0
 STEP_S = 0.01
-# A few frames catch the noise of a slow ball; only without a longer stretch they have to do.
+# A few frames catch the noise of a slow ball; only without a longer stretch they have to do, and
+# only when the next touch confirms them.
 ENOUGH_S = 0.1
+# Spread of what a stretch of ENOUGH_S tells, as a share of the speed; shorter ones know less.
+STRETCH_SPREAD = 0.1
+# The way to the next player: where both stood in metres, and when both touched the ball.
+PLACE_SPREAD_M, TOUCH_SPREAD_S, FLIGHT_SPREAD = 0.9, 0.025, 0.06
+# The ball flies in an arc, a little longer than the straight way.
+ARC = 1.03
 # No ball leaves the hand this much faster than it gets to the next player on average.
 MOST_OVER_AVERAGE = 1.6
 # The air only brakes it, so it cannot arrive sooner than it left the hand: a slower stretch is
@@ -150,10 +157,12 @@ def launch_speed(
         sights[frame] = (first, np.cross(ray, first), float(intrinsic[0, 0]))
     least = max(4, round(LEAST_FRAMES_S * fps))
     slowest, limit = 0.0, FASTEST_MPS
+    told: tuple[float, float] | None = None
     if end is not None and end[0] > anchor:
         way = float(np.linalg.norm(np.subtract(end[1].point, start.point)))
         average = way * fps / (end[0] - anchor)
         slowest, limit = LEAST_OF_AVERAGE * average, MOST_OVER_AVERAGE * average
+        told = _from_flight(way, (end[0] - anchor) / fps)
     found: list[Launch] = []
     for first_frame in sorted(sights):
         if first_frame > anchor + round(LATEST_S * fps):
@@ -162,8 +171,28 @@ def launch_speed(
         if launch is not None and slowest <= launch.speed_mps <= limit:
             found.append(launch)
     long = [item for item in found if (item.frames[-1] - item.frames[0]) / fps >= ENOUGH_S]
+    if told is None:
+        found = long
     # The first frames after the hand are the fastest: what comes later is the same flight.
-    return max(long or found, key=lambda item: item.speed_mps, default=None)
+    best = max(long or found, key=lambda item: item.speed_mps, default=None)
+    if best is None or told is None:
+        return best
+    stretch = (best.frames[-1] - best.frames[0]) / fps
+    spread = STRETCH_SPREAD * max(1.0, ENOUGH_S / stretch)
+    weight = told[1] ** 2 / (told[1] ** 2 + spread**2)
+    speed = best.speed_mps**weight * told[0] ** (1 - weight)
+    scale = speed / best.speed_mps
+    x, y, z = best.velocity
+    return replace(best, speed_mps=speed, velocity=(x * scale, y * scale, z * scale))
+
+
+def _from_flight(way: float, seconds: float) -> tuple[float, float]:
+    """Give the launch speed that brings a ball this far in this time, and its spread."""
+    braked = DRAG_PER_M * max(way, 0.1)
+    speed = ARC * way / seconds * braked / -float(np.expm1(-braked))
+    return speed, float(
+        np.hypot(np.hypot(PLACE_SPREAD_M / max(way, 0.1), TOUCH_SPREAD_S / seconds), FLIGHT_SPREAD)
+    )
 
 
 def _longest(

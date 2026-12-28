@@ -29,6 +29,9 @@ MaskCallback = Callable[[int, Masks], None]
 # The host predictor imports its own top-level packages and lazily registers CUDA operators.
 # Never mutate the network or keep an active tracking stream on the shared runner.
 _MODEL_LOCK = Lock()
+_MODEL_THREAD = ThreadPoolExecutor(1, "perframe-model")
+"""The network always runs in this thread. The card's libraries prepare themselves for every thread
+that ever runs it and never give that memory back: a live match grew by ten gigabytes."""
 FULL_BATCH = 14
 _CHANNELS = 3
 _SCAN_SIZE = (96, 54)
@@ -247,7 +250,9 @@ class PerframeRunner:
         with _MODEL_LOCK:
             if self._loaded is None:
                 self.validate_assets()
-                self._loaded = _load(self._source, self.checkpoint, self.device)
+                self._loaded = _MODEL_THREAD.submit(
+                    _load, self._source, self.checkpoint, self.device
+                ).result()
 
     def iter_frames(self, path: Path, *, on_masks: MaskCallback | None = None) -> Iterator[Row]:
         """Yield one row per source frame. Optional mask batches start at a one-based frame."""
@@ -309,6 +314,27 @@ class PerframeRunner:
                 )
                 number += len(prepared)
 
+    def _step(
+        self,
+        prepared: list[Any],
+        *,
+        stride: int,
+        stream: Any,  # noqa: ANN401
+        wants_masks: bool,
+    ) -> tuple[dict[str, Any], Masks | None]:
+        """Run the network over one batch and bring what is used back from the card."""
+        predictor = self._module()[0]
+        torch: Any = importlib.import_module("torch")
+        with torch.inference_mode():
+            rgb = torch.stack([entry[0] for entry in prepared]).to(self.device)
+            if stride > 1:
+                rgb = rgb.repeat_interleave(stride, 0)
+            output = stream.step(rgb[None])
+            values = {
+                key: output[key][0, ::stride].float().cpu() for key in (*predictor.USED, "anchor")
+            }
+            return values, _masks(output, stride) if wants_masks else None
+
     def _infer(
         self,
         prepared: list[Any],
@@ -321,18 +347,10 @@ class PerframeRunner:
     ) -> Iterator[Row]:
         """Run one batch and yield its rows, numbered from `number`."""
         predictor = self._module()[0]
-        torch: Any = importlib.import_module("torch")
-        with _MODEL_LOCK, torch.inference_mode():
-            rgb = torch.stack([entry[0] for entry in prepared]).to(self.device)
-            if stride > 1:
-                rgb = rgb.repeat_interleave(stride, 0)
-            output = stream.step(rgb[None])
-            values = {
-                key: output[key][0, ::stride].float().cpu() for key in (*predictor.USED, "anchor")
-            }
-            masks = _masks(output, stride) if on_masks is not None else None
-            del output, rgb
-        if on_masks is not None and masks is not None:
+        values, masks = _MODEL_THREAD.submit(
+            self._step, prepared, stride=stride, stream=stream, wants_masks=on_masks is not None
+        ).result()
+        if masks is not None and on_masks is not None:
             on_masks(number, masks)
         for index, (_, size) in enumerate(prepared):
             data = {key: value[index] for key, value in values.items()}

@@ -6,7 +6,9 @@ import hashlib
 import json
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import closing
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -15,6 +17,8 @@ import numpy as np
 from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest, RallyScanResult
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
+
+from .background_reader import BackgroundReader
 
 # Existing server namespace for player/ball proposals, independent of model weights.
 RECIPE = "rally-scan/player-ball-temporal-v1"
@@ -279,14 +283,10 @@ class RallyScanner:
             self._seen.move_to_end(key)
             return self._seen[key]
         observations: list[Observation] = []
-        batch: list[Sample] = []
-        for frame in sample_frames([segment]):
-            batch.append(frame)
-            if len(batch) == self.batch_size:
+        batches = batched(sample_frames([segment]), self.batch_size)
+        with closing(BackgroundReader(batches)) as reader:
+            for batch in reader:
                 observations.extend(self.observe(batch))
-                batch.clear()
-        if batch:
-            observations.extend(self.observe(batch))
         if key is not None:
             self._seen[key] = observations
             while len(self._seen) > REMEMBERED_SEGMENTS:

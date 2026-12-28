@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from volleyball_analysis_engine import perframe_runner
+from volleyball_analysis_engine.background_reader import BackgroundReader
 from volleyball_analysis_engine.perframe_runner import Image, Masks, PerframeRunner, Row
 
 
@@ -167,13 +168,13 @@ def test_a_broken_film_is_reported_and_a_reader_that_is_left_early_stops() -> No
         message = "broken"
         raise OSError(message)
 
-    reader = perframe_runner.BackgroundReader(film())
+    reader = BackgroundReader(film())
     seen: list[int] = []
     with pytest.raises(OSError, match="broken"):
         seen.extend(reader)
     reader.close()
 
-    endless = perframe_runner.BackgroundReader(iter(int, 1))
+    endless = BackgroundReader(iter(int, 1))
     assert next(iter(endless)) == 0
     endless.close()
     assert not endless.running

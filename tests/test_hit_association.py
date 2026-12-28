@@ -1,7 +1,5 @@
 """Action-aware hitter association regression tests."""
 
-from dataclasses import replace
-
 import pytest
 
 from volleyball_analysis_engine.association import HitAssociation, associate_hit

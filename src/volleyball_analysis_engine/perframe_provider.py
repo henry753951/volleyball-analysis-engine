@@ -325,7 +325,19 @@ class MotionRecorder(Protocol):
         ...
 
 
-def motion_recorder(runner: _Runner, spool: Path | None) -> MotionRecorder | None:
+class MovableRecorder(MotionRecorder, Protocol):
+    """A recording that begins in one process and ends in another."""
+
+    def hand_over(self, job: AIJobRequest) -> Any:  # noqa: ANN401
+        """Give up a recording that another process will finish; return what it needs for that."""
+        ...
+
+    def take_over(self, state: Any, rows: list[Row]) -> None:  # noqa: ANN401
+        """Go on with a recording from another process; `rows` are those of this one."""
+        ...
+
+
+def motion_recorder(runner: _Runner, spool: Path | None) -> MovableRecorder | None:
     """Load an operator-mounted adapter only on an explicitly configured host."""
     if spool is None:
         return None

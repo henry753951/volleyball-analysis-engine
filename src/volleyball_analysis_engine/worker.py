@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ctypes
-import gc
 import json
 import logging
 import os
@@ -12,7 +10,6 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from threading import Lock
 from typing import cast
 from uuid import UUID
 
@@ -35,11 +32,12 @@ from .config import Settings
 from .court_finder import RECIPE as COURT_FIND_RECIPE
 from .court_finder import CourtFinder, build_court_artifact
 from .fixed_court import FixedCourtLibrary, marked_court
+from .give_back import give_back_memory
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
 from .jersey_numbers import JerseyNumberFinder
 from .mono_ball import MonoBall
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
-from .perframe_provider import PerframeObservationProvider, motion_recorder
+from .perframe_provider import PerframeObservationProvider
 from .perframe_runner import PerframeRunner
 from .pipeline import AnalysisPipeline, PipelineConfig
 from .rally_scan import (
@@ -59,6 +57,7 @@ from .reid_feature_job import (
     SportsOsnetCropEncoder,
     build_reid_feature_artifacts,
 )
+from .separate_runner import SeparateRunner
 
 
 def match_bank_descriptor_artifacts(
@@ -97,27 +96,6 @@ def match_bank_descriptor_artifacts(
 
 LOGGER = logging.getLogger(__name__)
 FORGOTTEN_SECONDS = 86_400
-_GIVE_BACK_EVERY_S = 10.0
-_gave_back = Lock()
-_last_given = [-_GIVE_BACK_EVERY_S]
-
-
-def give_back_memory() -> bool:
-    """Return what finished jobs freed to the system.
-
-    The C library keeps it for every thread that ever decoded a picture. After a quarter of an hour
-    of a live match that was more than ten gigabytes, on a computer that also runs the site.
-    """
-    with _gave_back:
-        if time.monotonic() - _last_given[0] < _GIVE_BACK_EVERY_S:
-            return False
-        _last_given[0] = time.monotonic()
-    gc.collect()
-    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
-    if trim is None:
-        return False
-    trim(0)
-    return True
 
 
 def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
@@ -636,7 +614,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
 
     scan_runner = (
         # Five pictures a second need no speed, but the memory of the card is shared.
-        _perframe_runner(settings, fast=False)
+        PerframeRunner(
+            settings.perframe_root,
+            device=settings.device,
+            batch_size=settings.perframe_batch_size,
+        )
         if settings.rally_scan_enabled and settings.role != "analysis"
         else None
     )
@@ -764,19 +746,16 @@ async def run_split_workers(settings: Settings) -> None:
             await child.wait()
 
 
-def _perframe_runner(settings: Settings, *, fast: bool = True) -> PerframeRunner:
-    return PerframeRunner(
-        settings.perframe_root,
-        device=settings.device,
-        batch_size=settings.perframe_batch_size,
-        accelerator=settings.perframe_accelerator if fast else None,
-    )
-
-
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
     """Build the single model pipeline shared by online and offline entrypoints."""
-    runner = _perframe_runner(settings)
-    provider = PerframeObservationProvider(runner, motion_recorder(runner, settings.motion_spool))
+    runner = SeparateRunner(
+        settings.motion_spool,
+        root=settings.perframe_root,
+        device=settings.device,
+        batch_size=settings.perframe_batch_size,
+        accelerator=settings.perframe_accelerator,
+    )
+    provider = PerframeObservationProvider(runner, runner)
     mono = MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
     if mono is not None:
         mono.validate_assets()

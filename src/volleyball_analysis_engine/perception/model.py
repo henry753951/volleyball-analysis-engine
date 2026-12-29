@@ -6,13 +6,11 @@ import importlib
 import importlib.util
 import logging
 import sys
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 LOGGER = logging.getLogger(__name__)
-FULL_BATCH = 14
 _NEEDED = (
     "infer.py",
     "perframe.yml",
@@ -52,8 +50,8 @@ def check_model(folder: Path) -> None:
             raise FileNotFoundError(message)
 
 
-def load_model(folder: Path, device: str, accelerator: Path | None = None) -> HostModel:
-    """Import the installed model, load its weights and make it fast."""
+def load_model(folder: Path, device: str, batch: int, accelerator: Path | None = None) -> HostModel:
+    """Import the installed model, load its weights and make it fast for batches of one size."""
     for name, place in (
         ("models", folder),
         ("causal_multitask", folder / "vendor"),
@@ -71,7 +69,7 @@ def load_model(folder: Path, device: str, accelerator: Path | None = None) -> Ho
         code = _module_at(folder / "infer.py", "_volley_perframe")
         model = HostModel(code, code.load(checkpoint_of(folder)).to(device))
         if device.startswith("cuda"):
-            _speed_up(model, accelerator)
+            _speed_up(model, batch, accelerator)
         return model
     finally:
         sys.path.remove(str(folder))
@@ -89,12 +87,12 @@ def _module_at(path: Path, name: str) -> Any:  # noqa: ANN401
     return module
 
 
-def _speed_up(model: HostModel, accelerator: Path | None) -> None:
+def _speed_up(model: HostModel, batch: int, accelerator: Path | None) -> None:
     """Merge the training branches of the encoder and run the layers that cost most faster.
 
     A host can keep an accelerator made for its card and its weights; its `apply(net, predictor)`
-    replaces layers in place. Without one the two layers that repeat most are compiled. Fast layers
-    only take full batches: every other size would be compiled anew while a match is waiting.
+    replaces layers in place. Without one the two layers that repeat most are compiled, for the full
+    batches that the runner always gives.
     """
     torch: Any = importlib.import_module("torch")
     net = model.net
@@ -115,21 +113,10 @@ def _speed_up(model: HostModel, accelerator: Path | None) -> None:
     plain = [layer.forward for layer in layers]
     try:
         for layer in layers:
-            layer.forward = for_full_batches(layer.forward, torch)
-        clip = torch.zeros((1, FULL_BATCH, 3, 576, 1024), dtype=torch.uint8, device="cuda")
+            layer.forward = torch.compile(layer.forward, dynamic=False)
+        clip = torch.zeros((1, batch, 3, 576, 1024), dtype=torch.uint8, device="cuda")
         model.stream(half_rate=True, on_card=True).step(clip)
     except Exception:
         LOGGER.exception("The model could not be compiled and runs slower")
         for layer, forward in zip(layers, plain, strict=True):
             layer.forward = forward
-
-
-def for_full_batches(plain: Callable[..., Any], torch: Any) -> Callable[..., Any]:  # noqa: ANN401
-    """Compile a layer for the one batch size that nearly all work has."""
-    compiled = torch.compile(plain, dynamic=False)
-
-    def forward(first: Any, *rest: Any) -> Any:  # noqa: ANN401
-        images: Any = cast("list[Any]", first)[0] if isinstance(first, list) else first
-        return (compiled if len(images) == FULL_BATCH else plain)(first, *rest)
-
-    return forward

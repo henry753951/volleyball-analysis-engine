@@ -17,7 +17,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,6 +26,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from volleyball_analysis_engine.court.shot_camera import ShotCamera, solve_shot_camera
+
+from .reference_view import place_at, redraw
 
 if TYPE_CHECKING:
     from volleyball_analysis_engine.perception.result import InferenceResult
@@ -43,7 +45,6 @@ EMBEDDING = 64
 LOG_DISTANCE = 64
 BALL_BOX_M = 0.29
 """Side of the boxes Mono was trained with, about 1.4 ball diameters."""
-PATCH = 640
 ENCODER_BATCH = 64
 VIEWS_AT_ONCE = 64
 """Two pictures of 1.2 MB for every ball: a long rally kept two gigabytes of them."""
@@ -453,11 +454,7 @@ class MonoBall:
         self, clip_path: Path, inferred: InferenceResult, *, start: int = 0, stop: int | None = None
     ) -> _Clip | None:
         stop = inferred.frame_count if stop is None else stop
-        step = max(1, round(inferred.fps / MODEL_RATE_HZ))
-        pace = MODEL_RATE_HZ * step / inferred.fps
-        if abs(pace - 1) > PACE_TOLERANCE:
-            # Mono reads speed from evenly spaced frames; 25 or 50 fps footage would look slow.
-            return None
+        spacing = frames_between_looks(inferred.fps)
         shot = solve_shot_camera(
             {i: court for i, court in inferred.courts.items() if start <= i < stop},
             width=inferred.frame_width,
@@ -469,12 +466,13 @@ class MonoBall:
         self.prepare()
         solved = set(shot.frames.tolist())
         balls = {frame: ball for frame, ball in inferred.balls.items() if frame in solved}
-        frames = list(range(start, stop, step))
+        moments = np.arange(start, stop - 0.5, spacing)
         reference = self._reference(shot, inferred.frame_width, inferred.frame_height)
-        tokens = self._tokens(clip_path, frames, balls, shot, reference)
+        tokens = self._tokens(clip_path, moments, balls, shot, reference)
         if not any(item["valid"][0] for item in tokens):
             return None
-        return _Clip(shot, reference, tokens, np.arange(len(frames)) / MODEL_RATE_HZ, pace)
+        pace = MODEL_RATE_HZ * spacing / inferred.fps
+        return _Clip(shot, reference, tokens, np.arange(len(moments)) / MODEL_RATE_HZ, pace)
 
     def _measure(self, clip: _Clip, fps: float, hits: Sequence[Hit]) -> CameraEvidence:
         vectors = [item["tok"][0, :EMBEDDING] for item in clip.tokens if item["valid"][0]]
@@ -507,18 +505,24 @@ class MonoBall:
     def _tokens(
         self,
         clip_path: Path,
-        frames: Sequence[int],
+        moments: Array,
         balls: Mapping[int, BallObservation],
         shot: ShotCamera,
         reference: Any,  # noqa: ANN401
     ) -> list[dict[str, Any]]:
-        """Cut the ball out of every frame as the reference camera would have seen it."""
+        """Show the ball at every moment as the reference camera would have seen it.
+
+        How it looks comes from the nearest picture, where it is from the pictures on both sides.
+        """
         parts = self._parts
         size = parts["context"].SIZE
         rows: list[dict[str, Any]] = []
         views: list[tuple[int, Image, Image | None, Array]] = []
         capture = cv2.VideoCapture(str(clip_path))
-        wanted = set(frames)
+        frames = np.rint(moments).astype(int).tolist()
+        shown = {
+            frame: list(same) for frame, same in groupby(range(len(frames)), frames.__getitem__)
+        }
         previous: Image | None = None
         try:
             # Use decoder frame numbers, not an approximate timestamp seek.
@@ -530,7 +534,7 @@ class MonoBall:
                 if not success:
                     break
                 image = np.asarray(read, np.uint8)
-                if frame in wanted:
+                for index in shown.get(frame, ()):
                     row: dict[str, Any] = {
                         "uv": np.full((CANDIDATES, 2), np.nan, np.float32),
                         "wh": np.zeros((CANDIDATES, 2), np.float32),
@@ -539,8 +543,15 @@ class MonoBall:
                         "ctx": np.zeros((CANDIDATES, size, size, 4), np.uint8),
                     }
                     ball = balls.get(frame)
-                    if ball is not None:
-                        place, view, before, at = _redraw(
+                    place = place_at(
+                        moments[index],
+                        balls,
+                        shot,
+                        reference,
+                        size=(image.shape[1], image.shape[0]),
+                    )
+                    if ball is not None and place is not None:
+                        view, before, at = redraw(
                             image, previous, ball, frame=frame, shot=shot, reference=reference
                         )
                         row["uv"][0], row["conf"][0] = place, ball.confidence or 0.5
@@ -702,36 +713,12 @@ class _TokenSource:
         return {}
 
 
-def _redraw(
-    image: Image,
-    previous: Image | None,
-    ball: BallObservation,
-    *,
-    frame: int,
-    shot: ShotCamera,
-    reference: Any,  # noqa: ANN401
-) -> tuple[Array, Image, Image | None, Array]:
-    """Return the ball in the reference picture and the picture around it, now and before."""
-    height, width = image.shape[:2]
-
-    def turn(index: int) -> Array:
-        intrinsic, rotation = shot.at(index)
-        turned = reference.K @ reference.R @ rotation.T @ np.linalg.inv(intrinsic)
-        return np.asarray(turned / turned[2, 2], np.float64)
-
-    now = turn(frame)
-    moved = now @ np.asarray([ball.frame_pos[0] * width, ball.frame_pos[1] * height, 1.0])
-    place = np.asarray(moved[:2] / moved[2], np.float64)
-    corner = np.round(place) - PATCH / 2
-    window = np.asarray([[1, 0, -corner[0]], [0, 1, -corner[1]], [0, 0, 1]], np.float64)
-
-    def draw(source: Image, index: int) -> Image:
-        return np.asarray(
-            cv2.warpPerspective(source, window @ turn(index), (PATCH, PATCH)), np.uint8
-        )
-
-    before = None if previous is None else draw(previous, frame - 1)
-    return place, draw(image, frame), before, place - corner
+def frames_between_looks(fps: float) -> float:
+    """How many frames lie between two looks of Mono, which knows 30 of them a second only."""
+    spacing = fps / MODEL_RATE_HZ
+    whole = max(1, round(spacing))
+    # 29.97 is 30. Films of 24, 25 or 50 pictures a second are looked at between their frames.
+    return float(whole) if abs(whole / spacing - 1) <= PACE_TOLERANCE else spacing
 
 
 def nearby_hits(

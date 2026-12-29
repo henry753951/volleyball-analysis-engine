@@ -34,7 +34,7 @@ SAMPLE_SIZE = (1280, 720)
 REMEMBERED_SEGMENTS = 600
 LOST_END_US = 1_000_000
 CONTEXT_SAMPLES = 42
-"""Samples that the model sees together, three full batches of it."""
+"""Samples that the model sees together, full batches of it."""
 LEAD_US = 1_200_000
 TAIL_US = 900_000
 Progress = Callable[[float, str], None]

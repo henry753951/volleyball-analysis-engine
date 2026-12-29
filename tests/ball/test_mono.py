@@ -158,3 +158,10 @@ def test_tells_where_the_ball_comes_down() -> None:
     assert BallFlight({at: path[at] for at in range(35)}, 60.0).lands_after(0) is None
     # The film cuts to another camera on the way.
     assert BallFlight(path, 60.0, {"shot_starts": [20]}).lands_after(0) is None
+
+
+def test_a_film_of_any_rate_is_looked_at_thirty_times_a_second() -> None:
+    assert mono_ball.frames_between_looks(29.97) == 1
+    assert mono_ball.frames_between_looks(59.94) == 2
+    assert mono_ball.frames_between_looks(25.0) == pytest.approx(25 / 30)
+    assert mono_ball.frames_between_looks(50.0) == pytest.approx(50 / 30)

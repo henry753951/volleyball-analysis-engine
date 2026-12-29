@@ -19,7 +19,7 @@ from numpy.typing import NDArray
 
 from .background_reader import BackgroundReader
 from .film import Image, batches, decode, every_second, once
-from .model import FULL_BATCH, HostModel, check_model, checkpoint_of, load_model, model_folder
+from .model import HostModel, check_model, checkpoint_of, load_model, model_folder
 from .rows import SHOWN, Row, spread
 
 Masks = dict[str, NDArray[Any]]
@@ -39,18 +39,20 @@ _FULL_RATE, _HALF_RATE, _HALVES_FROM = 60.0, 30.0, 42.5
 """The model knows films with 60 and with 30 pictures a second; from here on it is a fast one."""
 _LEAST_BALL = 0.15
 """Weaker balls are left to `ball.match_ball`, which sees the whole film."""
+FULL_BATCH = 14
+"""Pictures at a time, which an accelerator is made for."""
 
 
-def _planes(output: dict[str, Any]) -> dict[str, Any]:
+def _planes(output: dict[str, Any], count: int) -> dict[str, Any]:
     """Pick only the planes the optional local segmentation exporter needs."""
-    fields = output["mask_fields"][0]
+    fields = output["mask_fields"][0][:count]
     return {
-        "valid": output["person_valid"][0],
-        "box": output["amodal_box"][0],
-        "roles": output["role"][0].argmax(-1),
-        "roi": output["roi"][0],
+        "valid": output["person_valid"][0][:count],
+        "box": output["amodal_box"][0][:count],
+        "roles": output["role"][0][:count].argmax(-1),
+        "roi": output["roi"][0][:count],
         "v": fields[:, :, 0],
-        "scene": output["scene_logits"][0],
+        "scene": output["scene_logits"][0][:count],
         "part": fields[:, :, 2:18].argmax(2).byte(),
     }
 
@@ -147,7 +149,7 @@ class PerframeRunner:
             if self._loaded is None:
                 self.validate_assets()
                 self._loaded = _MODEL_THREAD.submit(
-                    load_model, self.folder, self.device, self.accelerator
+                    load_model, self.folder, self.device, self.batch_size, self.accelerator
                 ).result()
 
     def iter_frames(self, path: Path, *, on_masks: MaskCallback | None = None) -> Iterator[Row]:
@@ -246,7 +248,14 @@ class PerframeRunner:
     def _step(
         self, pictures: list[Any], film: _Film, *, new_shot: bool, wants_masks: bool
     ) -> _Sent:
-        """Run the network over one batch and start to bring back what is used."""
+        """Run the network over one batch and start to bring back what is used.
+
+        Only the last pictures of a shot do not fill a batch, and the network looks back only. So
+        the last one is repeated and what is said about the copies is dropped: one size takes one
+        amount of memory, and all go the fast way.
+        """
+        count = len(pictures)
+        pictures = pictures + [pictures[-1]] * (self.batch_size - count)
         model = self._model()
         torch: Any = importlib.import_module("torch")
         if new_shot:
@@ -257,9 +266,10 @@ class PerframeRunner:
             rgb = torch.from_numpy(np.stack(pictures)).to(self.device).permute(0, 3, 1, 2)
             output = film.stream.step(rgb[None])
             values = {
-                key: output[key][0].float() for key in (*model.code.USED, "anchor", "ball_hit")
+                key: output[key][0][:count].float()
+                for key in (*model.code.USED, "anchor", "ball_hit")
             }
-            planes = _planes(output) if wants_masks else {}
+            planes = _planes(output, count) if wants_masks else {}
             host, event = _sent({**values, **{f"mask {key}": v for key, v in planes.items()}})
             return (
                 {key: host[key] for key in values},

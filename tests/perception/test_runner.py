@@ -63,7 +63,7 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PerframeRunner:
         def step(self, video: Any) -> Row:  # noqa: ANN401
             assert torch.is_inference_mode_enabled()
             count = video.shape[1]
-            assert 1 <= count <= 4
+            assert count == 4, "every batch is full"
             stamps = torch.arange(self.seen, self.seen + count)[None]
             self.seen += count
             return {
@@ -94,8 +94,8 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PerframeRunner:
 
     net = SimpleNamespace(kinematics=SimpleNamespace(tempo=0.0))
 
-    def load(folder: Path, device: str, accelerator: Path | None) -> HostModel:
-        assert (folder, device, accelerator) == (source, "cpu", None)
+    def load(folder: Path, device: str, batch: int, accelerator: Path | None) -> HostModel:
+        assert (folder, device, batch, accelerator) == (source, "cpu", 4, None)
         used = ("person_valid", "rgb", "stamp")
         return HostModel(SimpleNamespace(ChunkStream=Stream, USED=used, record=record), net)
 

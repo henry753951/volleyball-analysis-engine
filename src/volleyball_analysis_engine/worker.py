@@ -96,6 +96,8 @@ def match_bank_descriptor_artifacts(
 
 LOGGER = logging.getLogger(__name__)
 FORGOTTEN_SECONDS = 86_400
+SCAN_BATCH = 7
+"""Small, to leave the memory of the card to the analysis that runs beside the scan."""
 
 
 def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
@@ -617,7 +619,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
         PerframeRunner(
             settings.perframe_root,
             device=settings.device,
-            batch_size=settings.perframe_batch_size,
+            batch_size=SCAN_BATCH,
         )
         if settings.rally_scan_enabled and settings.role != "analysis"
         else None

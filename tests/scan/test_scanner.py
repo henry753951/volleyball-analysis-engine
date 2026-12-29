@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -51,40 +52,41 @@ def _request(**override: object) -> RallyScanJobRequest:
     )
 
 
-PLAYERS = [
-    {
-        "role": "player",
-        "skill": "none",
-        "detail": "stand",
-        "box": [[100 + 80 * i, 300], [140 + 80 * i, 480]],
-        "court_xy_m": [-6 + 1.1 * i, 0.5],
-        "height_m": 0.0,
-    }
-    for i in range(12)
-]
+Row = dict[str, Any]
 
 
-def _row(phase: str | None, group: str, *, x: float = 640.0) -> dict[str, object]:
-    ball = None if phase is None else {"phase": phase, "center": [x, 200], "score": 0.9}
-    return {"people": PLAYERS, "ball": ball, "group": group, "court_homography": [[1.0]]}
+def _row(ball: tuple[float, float] | None, *, away: float = 0.0, detail: str = "stand") -> Row:
+    """Six on each side; `away` is how far everybody has gone, in metres."""
+    people = [
+        {
+            "id": i,
+            "role": "player",
+            "skill": "none",
+            "detail": detail,
+            "box": [[100 + 80 * i, 300], [140 + 80 * i, 480]],
+            "court_xy_m": [(-7 + 2.2 * (i % 6)) / 2 + (5 if i > 5 else -4), i % 6 - 2.5 + away],
+            "height_m": 0.0,
+        }
+        for i in range(12)
+    ]
+    seen = None if ball is None else {"center": ball, "score": 0.9}
+    return {"people": people, "ball": seen, "shot": 0, "court_homography": [[1.0]]}
 
 
 def _film(rallies: list[tuple[int, int]], samples: int) -> list[Observation]:
-    """Between the rallies the ball is dead; every rally begins with a serve from the left."""
-    order = ["receive", "set", "spike", "receive", "set", "spike"]
-    teams = ["pass", "set", "spike", "pass", "set", "spike"]
-    found: list[Observation] = []
+    """Between the rallies everybody stands; in a rally they run and the ball is in the air."""
+    rows: list[Row] = []
     for index in range(samples):
-        row = _row("dead", "left winpoint")
-        for first, last in rallies:
-            if first - 5 <= index < first + 4:
-                row = _row("serve", "left serve", x=150 + 60 * (index - first + 5))
-            elif first + 4 <= index <= last:
-                step = (index - first - 4) // 6 % 6
-                side = "right" if (index - first - 4) // 18 % 2 == 0 else "left"
-                row = _row(order[step], f"{side} {teams[step]}", x=400 + 90 * (index % 6))
-        found.append(Observation(index * 200_000, tuple(sample_signs(row)), ball_place(row)))
-    return found
+        row = _row(None)
+        if any(first <= index <= last for first, last in rallies):
+            away = 0.4 * abs(index % 6 - 3)
+            row = _row((400 + 90 * (index % 6), 200), away=away, detail="side-step")
+        rows.append(row)
+    signs = sample_signs(rows, 1 / RATE_HZ)
+    return [
+        Observation(index * 200_000, tuple(shown), ball_place(row))
+        for index, (row, shown) in enumerate(zip(rows, signs, strict=True))
+    ]
 
 
 def test_find_rallies_in_capture_time() -> None:
@@ -109,17 +111,26 @@ def test_missing_media_stops_play_and_padding() -> None:
         assert rally.end_us <= 95 * 200_000 or rally.start_us >= 110 * 200_000
 
 
+def _named(rows: list[Row]) -> dict[str, float]:
+    return dict(zip(NAMES, sample_signs(rows, 0.2)[-1], strict=True))
+
+
 def test_sample_signs_name_every_column_and_ignore_the_officials() -> None:
-    row = _row("spike", "right_spike")
-    signs = dict(zip(NAMES, sample_signs(row), strict=True))
-    assert (signs["ball spike"], signs["team spike"], signs["team one-sided"]) == (0.9, 1.0, 0.0)
-    assert ball_place(row) == (0.5, pytest.approx(200 / 720))
-    referee = {**PLAYERS[0], "role": "first referee", "skill": "spiking", "detail": "serve"}
-    crowd = dict(zip(NAMES, sample_signs({**row, "people": [*PLAYERS, referee]}), strict=True))
-    assert crowd == signs
-    empty = sample_signs({"people": [], "ball": None, "group": None})
+    rows = [_row((640, 200)), _row((640, 200), away=0.6, detail="side-step")]
+    signs = _named(rows)
+    assert (signs["both sides"], signs["sidesteps"], signs["ball above all"]) == (1.0, 1.0, 1.0)
+    assert signs["mean speed"] == pytest.approx(1.0)
+    assert ball_place(rows[0]) == (0.5, pytest.approx(200 / 720))
+    referee = {**rows[1]["people"][0], "role": "first referee", "detail": "serve"}
+    assert _named([rows[0], {**rows[1], "people": [*rows[1]["people"], referee]}]) == signs
+    empty = sample_signs([{"people": [], "ball": None, "shot": 0}], 0.2)[0]
     assert len(empty) == len(NAMES)
     assert np.isfinite(empty).all()
+
+
+def test_nobody_runs_across_a_cut() -> None:
+    before, after = _row(None), _row(None, away=3.0) | {"shot": 1}
+    assert _named([before, after])["top speed"] == 0.0
 
 
 def test_result_reports_only_rallies_owned_by_the_core() -> None:
@@ -185,7 +196,7 @@ class _Runner:
     def sample_frames(self, images: list[NDArray[np.uint8]], fps: float) -> list[dict[str, object]]:
         assert fps == RATE_HZ
         self.batches.append(len(images))
-        return [{"people": [], "ball": None} for _ in images]
+        return [{"people": [], "ball": None, "shot": 0} for _ in images]
 
 
 def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

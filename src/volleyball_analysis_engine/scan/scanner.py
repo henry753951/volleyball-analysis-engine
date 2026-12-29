@@ -33,8 +33,8 @@ STEP_US = 1_000_000 // RATE_HZ
 SAMPLE_SIZE = (1280, 720)
 REMEMBERED_SEGMENTS = 600
 LOST_END_US = 1_000_000
-CONTEXT_SAMPLES = 40
-"""Samples that the model sees together: a serve or a pause is told by what surrounds it."""
+CONTEXT_SAMPLES = 42
+"""Samples that the model sees together, three full batches of it."""
 LEAD_US = 1_200_000
 TAIL_US = 900_000
 Progress = Callable[[float, str], None]
@@ -158,9 +158,10 @@ class RallyScanner:
     def observe(self, frames: Sequence[Sample]) -> list[Observation]:
         """Keep sample times independent of the runner's batch-local frame and shot IDs."""
         rows = self.runner.sample_frames([item.image for item in frames], fps=RATE_HZ)
+        signs = sample_signs(rows, 1 / RATE_HZ)
         return [
-            Observation(frame.time_us, tuple(sample_signs(row)), ball_place(row))
-            for frame, row in zip(frames, rows, strict=True)
+            Observation(frame.time_us, tuple(shown), ball_place(row))
+            for frame, shown, row in zip(frames, signs, rows, strict=True)
         ]
 
     def has_seen(self, key: str, start_us: int) -> bool:

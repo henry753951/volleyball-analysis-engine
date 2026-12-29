@@ -1,8 +1,11 @@
 """What every sample of a sparse scan shows about play.
 
-A few times a second the perception model names the state of the ball, what the teams do and what
-every player does. No single sign tells a rally: players walk, throw balls back and warm up. So
-every sample gets one row with what was seen around it, from some seconds before to a few after.
+A few pictures a second are too few for the names that the perception model gives to the state of
+the ball and of the teams, and in a hall it never saw they are wrong at any rate. So play is told
+from what can be measured: how many stand on each side, how fast they go, how many stand still, and
+whether the ball flies above everybody. No single sign tells a rally: players walk, throw balls
+back and warm up. So every sample gets one row with what was seen around it, from some seconds
+before to a few after.
 """
 
 from __future__ import annotations
@@ -15,26 +18,28 @@ import numpy as np
 from numpy.typing import NDArray
 
 Array = NDArray[np.float64]
+Row = Mapping[str, Any]
 WIDTH, HEIGHT = 1280.0, 720.0
 COURT_M, NET_M = 18.0, 9.0
-PHASES = ("dead", "serve", "receive", "set", "spike", "block")
-GROUPS = ("serve", "pass", "set", "spike", "winpoint")
 SKILLS = ("receiving", "setting", "spiking", "blocking")
 SERVING = frozenset({"serve", "serve run-up"})
 READY = frozenset({"ready", "side-step", "run-up", "jump", "jump set", "dig", "dive", "spike"})
+SIDESTEPS = frozenset({"side-step", "backwards"})
 BEHIND_M, FAR_BEHIND_M = 0.3, 5.0
+AROUND_M = 0.5, 1.0
+"""So far beside the long and the side line somebody still belongs to the court."""
+FASTEST = 8.0
+"""Metres a second. More is another player with the same number."""
+JOGGING = 3.0
 MAX_STEP = 0.25
 """Share of the picture. A ball that jumps farther between two samples is another ball."""
 EDGES = (-6.0, -3.0, -1.6, -0.8, -0.3, 0.3, 0.8, 1.6, 3.0)
 """Seconds beside the sample. Nothing later is used, so a live match waits no longer."""
 NAMES = (
-    *(f"ball {name}" for name in PHASES),
     "ball seen",
     "ball score",
     "ball speed",
     "ball height",
-    *(f"team {name}" for name in GROUPS),
-    "team one-sided",
     *(f"does {name}" for name in SKILLS),
     "serves",
     "tosses",
@@ -47,6 +52,12 @@ NAMES = (
     "server behind",
     "at the net",
     "court",
+    "both sides",
+    "mean speed",
+    "top speed",
+    "stands",
+    "sidesteps",
+    "ball above all",
 )
 
 
@@ -54,27 +65,51 @@ def _number(value: Any) -> float:  # noqa: ANN401
     return float(value) if value is not None and np.isfinite(value) else 0.0
 
 
-def sample_signs(row: Mapping[str, Any]) -> list[float]:
-    """Say what one sample shows, without its neighbours; the speed of the ball comes later."""
-    players = [p for p in row["people"] if p.get("role") == "player"]
-    count = max(1, len(players))
-    ball = cast("Mapping[str, Any]", row.get("ball") or {})
-    phase, score = ball.get("phase"), _number(ball.get("score"))
-    team = str(row.get("group") or "").replace("_", " ").split(" ")
-    side, play = (team[0], team[1]) if len(team) == 2 else ("", "")  # noqa: PLR2004
-    details = [str(p.get("detail")) for p in players]
-    skills = [p.get("skill") for p in players]
-    places = [NET_M + p["court_xy_m"][0] for p in players if p.get("court_xy_m") is not None]
-    heights = [(p["box"][1][1] - p["box"][0][1]) / HEIGHT for p in players]
-    center = ball.get("center")
+def _players(row: Row) -> list[Row]:
+    return [person for person in row["people"] if person.get("role") == "player"]
+
+
+def _places(row: Row) -> dict[int, tuple[float, float]]:
+    """Where every player stands, in metres from the middle of the court."""
+    return {
+        player["id"]: (player["court_xy_m"][0], player["court_xy_m"][1])
+        for player in _players(row)
+        if player.get("court_xy_m") is not None
+    }
+
+
+def _speeds(row: Row, before: Row | None, step_s: float) -> list[float]:
+    """Metres a second of everybody who was also seen in the sample before."""
+    if before is None or before["shot"] != row["shot"]:
+        return []
+    earlier = _places(before)
     return [
-        *(score * (phase == name) for name in PHASES),
+        min(FASTEST, float(np.hypot(x - earlier[track][0], y - earlier[track][1])) / step_s)
+        for track, (x, y) in _places(row).items()
+        if track >= 0 and track in earlier
+    ]
+
+
+def _sample_signs(row: Row, before: Row | None, step_s: float) -> list[float]:
+    players, places = _players(row), list(_places(row).values())
+    count = max(1, len(players))
+    ball = cast("Row", row.get("ball") or {})
+    center = ball.get("center")
+    details = [str(player.get("detail")) for player in players]
+    skills = [player.get("skill") for player in players]
+    tops = [player["box"][0][1] for player in players]
+    heights = [(player["box"][1][1] - player["box"][0][1]) / HEIGHT for player in players]
+    along = [NET_M + x for x, _ in places]
+    on_court = [
+        x for x, y in places if abs(x) <= NET_M + AROUND_M[0] and abs(y) <= NET_M / 2 + AROUND_M[1]
+    ]
+    left = sum(x < 0 for x in on_court)
+    speeds = _speeds(row, before, step_s)
+    return [
         float(center is not None),
-        score,
+        _number(ball.get("score")),
         0.0,
         1.0 - center[1] / HEIGHT if center is not None else 0.5,
-        *(float(play == name) for name in GROUPS),
-        float(side in {"left", "l"}),
         *(min(3, skills.count(name)) / 3 for name in SKILLS),
         float(any(item in SERVING for item in details)),
         float("toss" in details),
@@ -87,18 +122,29 @@ def sample_signs(row: Mapping[str, Any]) -> list[float]:
         float(
             any(
                 -FAR_BEHIND_M < x < BEHIND_M or COURT_M - BEHIND_M < x < COURT_M + FAR_BEHIND_M
-                for x in places
+                for x in along
             )
         ),
-        sum(abs(x - NET_M) < 1.5 for x in places) / 6,  # noqa: PLR2004
-        float(bool(row.get("court") or row.get("court_homography") is not None)),
+        sum(abs(x - NET_M) < 1.5 for x in along) / 6,  # noqa: PLR2004
+        float(row.get("court_homography") is not None),
+        min(left, len(on_court) - left, 6) / 6,
+        float(np.mean(speeds)) / JOGGING if speeds else 0.0,
+        max(speeds, default=0.0) / FASTEST,
+        sum(item == "stand" for item in details) / count,
+        sum(item in SIDESTEPS for item in details) / count,
+        float(center is not None and bool(tops) and center[1] < min(tops)),
     ]
 
 
-def ball_place(row: Mapping[str, Any]) -> tuple[float, float] | None:
+def sample_signs(rows: Sequence[Row], step_s: float) -> list[list[float]]:
+    """Say what every sample of one sequence shows; the speed of the ball comes later."""
+    befores = [None, *rows[:-1]]
+    return [_sample_signs(row, before, step_s) for before, row in zip(befores, rows, strict=True)]
+
+
+def ball_place(row: Row) -> tuple[float, float] | None:
     """Give the place of the ball in shares of the picture."""
-    ball = cast("Mapping[str, Any]", row.get("ball") or {})
-    center = ball.get("center")
+    center = cast("Row", row.get("ball") or {}).get("center")
     return None if center is None else (float(center[0]) / WIDTH, float(center[1]) / HEIGHT)
 
 

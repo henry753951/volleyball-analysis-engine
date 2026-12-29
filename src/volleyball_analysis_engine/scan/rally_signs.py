@@ -26,6 +26,8 @@ SERVING = frozenset({"serve", "serve run-up"})
 READY = frozenset({"ready", "side-step", "run-up", "jump", "jump set", "dig", "dive", "spike"})
 SIDESTEPS = frozenset({"side-step", "backwards"})
 BEHIND_M, FAR_BEHIND_M = 0.3, 5.0
+STEPS_IN_M, SERVES_WITHIN_M = 0.6, 6.0
+SERVES = SERVING | {"toss", "holds the ball"}
 AROUND_M = 0.5, 1.0
 """So far beside the long and the side line somebody still belongs to the court."""
 FASTEST = 8.0
@@ -140,6 +142,21 @@ def sample_signs(rows: Sequence[Row], step_s: float) -> list[list[float]]:
     """Say what every sample of one sequence shows; the speed of the ball comes later."""
     befores = [None, *rows[:-1]]
     return [_sample_signs(row, before, step_s) for before, row in zip(befores, rows, strict=True)]
+
+
+def at_the_end_lines(row: Row) -> tuple[float, float]:
+    """How much somebody behind the left and the right end line looks like the server."""
+    behind = [0.0, 0.0]
+    for player in _players(row):
+        if player.get("court_xy_m") is None:
+            continue
+        along, across = player["court_xy_m"][:2]
+        beyond = abs(along) - NET_M
+        if not -STEPS_IN_M < beyond < FAR_BEHIND_M or abs(across) > SERVES_WITHIN_M:
+            continue
+        weight = 1.0 if beyond > 0 else 0.3
+        behind[int(along > 0)] += weight * (2 if player.get("detail") in SERVES else 1)
+    return behind[0], behind[1]
 
 
 def ball_place(row: Row) -> tuple[float, float] | None:

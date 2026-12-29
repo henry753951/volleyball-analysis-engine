@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +14,16 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest
 
 from volleyball_analysis_engine.scan import scanner as rally_scan
-from volleyball_analysis_engine.scan.rally_signs import NAMES, ball_place, sample_signs
+from volleyball_analysis_engine.scan.rally_signs import (
+    NAMES,
+    at_the_end_lines,
+    ball_place,
+    sample_signs,
+)
 from volleyball_analysis_engine.scan.scanner import (
     RATE_HZ,
     RECIPE,
+    STEP_US,
     Observation,
     RallyCandidate,
     SourceSegment,
@@ -100,6 +107,25 @@ def test_find_rallies_in_capture_time() -> None:
         assert 0 < rally.confidence <= 1
 
 
+def test_who_serves_is_told_by_who_stands_behind_the_end_line() -> None:
+    """The place at the end lines counts around the serve only, and has to be clear."""
+    film = [
+        replace(item, behind=(1.0, 0.0) if item.time_us < 100 * STEP_US else (0.0, 1.0))
+        for item in _film([(60, 100), (170, 200)], 260)
+    ]
+    rallies = find_rallies(film, start_us=0, end_us=260 * STEP_US)
+    assert [rally.serving_side for rally in rallies] == ["left", "right"]
+    unclear = [replace(item, behind=(1.0, 0.9)) for item in film]
+    assert find_rallies(unclear, start_us=0, end_us=260 * STEP_US)[0].serving_side is None
+    server = {"role": "player", "court_xy_m": [9.4, 1.0], "detail": "serve"}
+    others = [
+        {"role": "player", "court_xy_m": [-8.0, 1.0], "detail": "ready"},
+        {"role": "coach", "court_xy_m": [-9.5, 1.0], "detail": "stand"},
+        {"role": "player", "court_xy_m": None, "detail": "stand"},
+    ]
+    assert at_the_end_lines({"people": [server, *others]}) == (0.0, 2.0)
+
+
 def test_nothing_is_found_in_a_pause() -> None:
     assert find_rallies(_film([], 200), start_us=0, end_us=40_000_000) == []
     assert find_rallies([], start_us=0, end_us=40_000_000) == []
@@ -139,7 +165,7 @@ def test_result_reports_only_rallies_owned_by_the_core() -> None:
         _request(),
         [
             RallyCandidate(50_000_000, 62_000_000, 0.9),
-            RallyCandidate(112_000_000, 126_000_000, 0.8764),
+            RallyCandidate(112_000_000, 126_000_000, 0.8764, "left"),
             RallyCandidate(130_000_000, 140_000_000, 0.9),
         ],
     )
@@ -150,6 +176,7 @@ def test_result_reports_only_rallies_owned_by_the_core() -> None:
             "start_capture_time_us": "112000000",
             "end_capture_time_us": "126000000",
             "confidence_permille": 876,
+            "serving_side": "left",
         }
     ]
 

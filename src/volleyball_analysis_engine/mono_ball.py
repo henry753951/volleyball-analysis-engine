@@ -45,6 +45,8 @@ BALL_BOX_M = 0.29
 """Side of the boxes Mono was trained with, about 1.4 ball diameters."""
 PATCH = 640
 ENCODER_BATCH = 64
+VIEWS_AT_ONCE = 64
+"""Two pictures of 1.2 MB for every ball: a long rally kept two gigabytes of them."""
 CLIPS_TO_KNOW_A_CAMERA = 8
 REMEMBERED_CLIPS = 40
 SAME_CAMERA_M = 0.75
@@ -117,10 +119,12 @@ class BallFlight:
                 continue
             if not self._same_shot(frame, at):
                 return None
+            if not self._same_shot(at, at + beside):
+                later = None
             around = [
                 self.positions[near][2]
                 for near in range(at - beside, at + beside + 1)
-                if near in self.positions
+                if near in self.positions and self._same_shot(at, near)
             ]
             lowest = place[2] <= min(around)
             bounces = later is not None and later[2] > place[2] + BOUNCE_M
@@ -543,6 +547,9 @@ class MonoBall:
                         row["crops"][0] = parts["crop"](view, at)[0]
                         views.append((len(rows), view, before, at))
                     rows.append(row)
+                    if len(views) == VIEWS_AT_ONCE:
+                        self._measure_boxes(rows, views, reference)
+                        views.clear()
                 previous = image
         finally:
             capture.release()

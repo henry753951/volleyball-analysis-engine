@@ -90,7 +90,10 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PerframeRunner:
     net = object()
     loads: list[Path] = []
 
-    def load(root: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
+    def load(
+        root: Path, checkpoint: Path, device: str, accelerator: Path | None
+    ) -> tuple[Any, Any, Any]:
+        assert accelerator is None
         assert root == source
         assert device == "cpu"
         assert checkpoint == source / "weights/e30.pt"
@@ -211,3 +214,16 @@ def test_a_repeated_picture_is_looked_at_once() -> None:
     shown.clear()
     assert len(list(once([pictures[0]] * 7, shown))) == 3
     assert shown == [3, 3, 1]
+
+
+def test_a_ball_alone_in_a_still_hall_moves_the_picture() -> None:
+    """Noise all over is a repeated picture, one small spot that changes is not."""
+    noise = np.random.default_rng(0)
+    still = np.full((360, 640, 3), 90, np.uint8)
+    film = [still.copy() for _ in range(3)]
+    for y, x in zip(noise.integers(0, 360, 150), noise.integers(0, 640, 150), strict=True):
+        film[1][y, x] = 130
+    cv2.circle(film[2], (300, 200), 6, (240, 240, 240), -1)
+    shown: list[int] = []
+    assert len(list(once(film, shown))) == 2
+    assert shown == [2, 1]

@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     motion_spool: Path | None = None
     perframe_root: Path = Path(".models/perframe")
     perframe_batch_size: int = Field(default=14, ge=1, le=64)
+    # Host-provided module that runs layers of that model faster, made for the card and the weights.
+    perframe_accelerator: Path | None = None
     # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
     unified_batch_size: int = Field(default=8, ge=1, le=64)
     multitask_sdk_root: Path = Path("src")

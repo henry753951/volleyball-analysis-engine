@@ -638,7 +638,8 @@ async def run_provider_work_worker(settings: Settings) -> None:
         await context.complete(result_schema_version="1.0.0", artifacts=list(result.artifacts))
 
     scan_runner = (
-        _perframe_runner(settings)
+        # Five pictures a second need no speed, but the memory of the card is shared.
+        _perframe_runner(settings, fast=False)
         if settings.rally_scan_enabled and settings.role != "analysis"
         else None
     )
@@ -766,9 +767,12 @@ async def run_split_workers(settings: Settings) -> None:
             await child.wait()
 
 
-def _perframe_runner(settings: Settings) -> PerframeRunner:
+def _perframe_runner(settings: Settings, *, fast: bool = True) -> PerframeRunner:
     return PerframeRunner(
-        settings.perframe_root, device=settings.device, batch_size=settings.perframe_batch_size
+        settings.perframe_root,
+        device=settings.device,
+        batch_size=settings.perframe_batch_size,
+        accelerator=settings.perframe_accelerator if fast else None,
     )
 
 

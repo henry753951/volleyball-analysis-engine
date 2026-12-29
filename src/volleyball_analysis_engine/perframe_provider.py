@@ -14,6 +14,7 @@ from dataclasses import replace
 from itertools import groupby
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any, Protocol
 
@@ -344,6 +345,8 @@ class PerframeObservationProvider:
 
     source_name = SOURCE
     effective_backend = "perframe-causal"
+    shares_the_card = True
+    """It lets the next clip in by itself, as soon as the card has seen this one."""
 
     def __init__(self, runner: _Runner, recorder: MotionRecorder | None = None) -> None:
         """Store the host adapter without loading it."""
@@ -351,6 +354,7 @@ class PerframeObservationProvider:
         self.recorder = recorder
         self.checkpoint = runner.checkpoint
         self._digest: str | None = None
+        self._card = Lock()
 
     def validate_assets(self) -> None:
         """Verify the host dependencies and checkpoint before taking a lease."""
@@ -378,7 +382,10 @@ class PerframeObservationProvider:
         report: ProgressReporter,
         court: CourtMatch | None = None,
     ) -> InferenceResult:
-        """Consume exactly one observation per canonical frame."""
+        """Consume exactly one observation per canonical frame.
+
+        One clip at a time has the card. What follows needs no card, so the next clip starts then.
+        """
         started = perf_counter()
         self.prepare(report)
         ready = perf_counter()
@@ -403,8 +410,12 @@ class PerframeObservationProvider:
                 yield row
 
         try:
+            with self._card:
+                begun = perf_counter()
+                rows = list(observe())
+            watched = perf_counter()
             result = rows_to_inference(
-                observe(), width=video.width, height=video.height, fps=fps, court=court
+                rows, width=video.width, height=video.height, fps=fps, court=court
             )
             if result.frame_count != count:
                 message = f"decoded frame count mismatch: job={count}, decoded={result.frame_count}"
@@ -419,7 +430,6 @@ class PerframeObservationProvider:
         finally:
             if recorder:
                 recorder.discard(job)
-        elapsed = perf_counter() - ready
         result.metadata.update(
             checkpoint_sha256=self._digest,
             person_pose_recipe={
@@ -432,7 +442,9 @@ class PerframeObservationProvider:
             },
             timing={
                 "model_load_seconds": ready - started,
-                "clip_inference_seconds": elapsed,
+                "queue_seconds": begun - ready,
+                "clip_inference_seconds": watched - begun,
+                "finish_seconds": perf_counter() - watched,
                 "frames": count,
                 "source_fps": fps,
             },

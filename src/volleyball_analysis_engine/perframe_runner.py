@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
@@ -26,6 +27,7 @@ Image = NDArray[np.uint8]
 Row = dict[str, Any]
 Masks = dict[str, NDArray[Any]]
 MaskCallback = Callable[[int, Masks], None]
+type _Sent = tuple[tuple[dict[str, Any], dict[str, Any] | None], Any]
 
 # The host predictor imports its own top-level packages and lazily registers CUDA operators.
 # Never mutate the network or keep an active tracking stream on the shared runner.
@@ -33,6 +35,8 @@ _MODEL_LOCK = Lock()
 _MODEL_THREAD = ThreadPoolExecutor(1, "perframe-model")
 """The network always runs in this thread. The card's libraries prepare themselves for every thread
 that ever runs it and never give that memory back: a live match grew by ten gigabytes."""
+_COPY_THREAD = ThreadPoolExecutor(1, "perframe-copy")
+"""Waits for what the card sends back, while the card is already at the next pictures."""
 FULL_BATCH = 14
 _CHANNELS = 3
 _SCAN_SIZE = (96, 54)
@@ -42,13 +46,16 @@ _COLOR_SHIFT, _LARGE_COLOR_SHIFT = 0.30, 0.50
 _REPEAT_SIZE, _NOISE, _REPEATED_SHARE, _MOST_SHOWN = (640, 360), 12, 0.0015, 3
 """In 1,700 pictures of a broadcast a repeated one changed at most 165 of these pixels, any other at
 least 1,192. A still picture is looked at again after this many frames."""
+_SPOT, _MOST_IN_A_SPOT = 20, 40
 _LEAST_RATE_FOR_REPEATS = 45.0
 _LOW_CORRELATION = 0.30
 _HALF_RATE = 30.0
 _RESIZERS = 3
 
 
-def _load(source: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
+def _load(
+    source: Path, checkpoint: Path, device: str, accelerator: Path | None = None
+) -> tuple[Any, Any, Any]:
     """Load the installed predictor and its own preprocessing under the model lock."""
     for name, folder in (
         ("models", source),
@@ -77,7 +84,7 @@ def _load(source: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
         prepare_image = importlib.import_module("predict")._prepare  # noqa: SLF001
         net = net.to(device)
         if device.startswith("cuda"):
-            _speed_up(net, predictor)
+            _speed_up(net, predictor, accelerator)
         return predictor, net, prepare_image
     finally:
         sys.path.remove(str(source))
@@ -85,12 +92,14 @@ def _load(source: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
             sys.path.remove(vendor)
 
 
-def _speed_up(net: Any, predictor: Any) -> None:  # noqa: ANN401
-    """Merge the training branches of the encoder and compile the two layers that repeat most.
+def _speed_up(net: Any, predictor: Any, accelerator: Path | None) -> None:  # noqa: ANN401
+    """Merge the training branches of the encoder and run the layers that cost most faster.
 
-    Measured on an RTX 3090: 28 frames a second as delivered, 32 merged, 35 also compiled. Boxes
-    move by about a tenth of a pixel. The compiled layers only take full batches: every other size
-    would be compiled anew while a match is waiting.
+    A host can keep an accelerator made for its card and its weights; its `apply(net, predictor)`
+    replaces layers in place. Without one the two layers that repeat most are compiled. Measured on
+    an RTX 3090: 28 frames a second as delivered, 32 merged, 35 compiled. Boxes move by about a
+    tenth of a pixel. Fast layers only take full batches: every other size would be compiled anew
+    while a match is waiting.
     """
     torch: Any = importlib.import_module("torch")
     with torch.no_grad():
@@ -98,6 +107,14 @@ def _speed_up(net: Any, predictor: Any) -> None:  # noqa: ANN401
             if hasattr(module, "convert_to_deploy"):
                 module.convert_to_deploy()
         net.base.encoder.to(memory_format=torch.channels_last)
+    if accelerator is not None:
+        try:
+            _module_at(accelerator).apply(net, predictor)
+        except Exception:
+            LOGGER.exception("The accelerator does not run; the layers are compiled instead")
+        else:
+            LOGGER.info("The per-frame model runs with %s", accelerator)
+            return
     layers = (net.base.backbone, net.base.encoder)
     plain = [layer.forward for layer in layers]
     try:
@@ -109,6 +126,16 @@ def _speed_up(net: Any, predictor: Any) -> None:  # noqa: ANN401
         LOGGER.exception("The model could not be compiled and runs slower")
         for layer, forward in zip(layers, plain, strict=True):
             layer.forward = forward
+
+
+def _module_at(path: Path) -> Any:  # noqa: ANN401
+    spec = importlib.util.spec_from_file_location("_volley_accelerator", path)
+    if not spec or not spec.loader:
+        message = f"Cannot load {path}"
+        raise ImportError(message)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def for_full_batches(plain: Callable[..., Any], torch: Any) -> Callable[..., Any]:  # noqa: ANN401
@@ -145,7 +172,11 @@ def _is_cut(previous: Image, current: Image) -> bool:
 
 def _repeats(picture: Image, before: Image) -> bool:
     changed = cv2.absdiff(picture, before) > _NOISE
-    return int(np.count_nonzero(changed)) <= _REPEATED_SHARE * changed.size
+    if int(np.count_nonzero(changed)) > _REPEATED_SHARE * changed.size:
+        return False
+    # Noise lies anywhere. Something small that moves, such as the ball, changes one spot.
+    spots = cv2.boxFilter(changed.astype(np.float32), -1, (_SPOT, _SPOT), normalize=False)
+    return not np.any(spots > _MOST_IN_A_SPOT)
 
 
 def once(images: Iterable[Image], shown: list[int]) -> Iterator[Image]:
@@ -230,10 +261,10 @@ def _decode(capture: cv2.VideoCapture, path: Path) -> Iterator[Image]:
         yield cast("Image", image)
 
 
-def _masks(output: dict[str, Any], stride: int) -> Masks:
-    """Copy only the planes the optional local segmentation exporter needs."""
+def _planes(output: dict[str, Any], stride: int) -> dict[str, Any]:
+    """Pick only the planes the optional local segmentation exporter needs."""
     fields = output["mask_fields"][0, ::stride]
-    tensors = {
+    return {
         "valid": output["person_valid"][0, ::stride],
         "box": output["amodal_box"][0, ::stride],
         "roles": output["role"][0, ::stride].argmax(-1),
@@ -242,16 +273,59 @@ def _masks(output: dict[str, Any], stride: int) -> Masks:
         "scene": output["scene_logits"][0, ::stride],
         "part": fields[:, :, 2:18].argmax(2).byte(),
     }
-    return {
-        key: (value.float() if value.is_floating_point() else value).cpu().numpy()
-        for key, value in tensors.items()
-    }
+
+
+def _sent(tensors: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    """Start to copy tensors from the card; the event tells when everything has arrived."""
+    torch: Any = importlib.import_module("torch")
+    host: dict[str, Any] = {}
+    for key, tensor in tensors.items():
+        value = tensor.float() if tensor.is_floating_point() else tensor
+        if not value.is_cuda:
+            host[key] = value
+            continue
+        host[key] = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+        host[key].copy_(value, non_blocking=True)
+    if not any(tensor.is_cuda for tensor in tensors.values()):
+        return host, None
+    event = torch.cuda.Event()
+    event.record()
+    return host, event
+
+
+def _arrived(step: Future[_Sent]) -> tuple[dict[str, Any], Masks | None]:
+    """Wait for a batch and take it out of the memory that is kept for the card."""
+    (values, planes), event = step.result()
+    if event is not None:
+        event.synchronize()
+    return (
+        {key: value.clone() for key, value in values.items()},
+        None if planes is None else {key: value.numpy().copy() for key, value in planes.items()},
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Seen:
+    """A batch that the card works on, and which frames it stands for."""
+
+    answer: Future[tuple[dict[str, Any], Masks | None]]
+    sizes: list[Any]
+    times: list[int]
+    shot: int
+    number: int
 
 
 class PerframeRunner:
     """One eval network, with independent causal history per clip or sample sequence."""
 
-    def __init__(self, root: Path, *, device: str, batch_size: int = FULL_BATCH) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        device: str,
+        batch_size: int = FULL_BATCH,
+        accelerator: Path | None = None,
+    ) -> None:
         """Accept the mounted model bundle, or the model subdirectory itself."""
         if batch_size < 1:
             message = "Batch size must be positive"
@@ -259,6 +333,7 @@ class PerframeRunner:
         self.root = root
         self.device = device
         self.batch_size = batch_size
+        self.accelerator = accelerator
         self._source = (root if (root / "infer.py").is_file() else root / "model").resolve()
         self._loaded: tuple[Any, Any, Any] | None = None
 
@@ -289,7 +364,7 @@ class PerframeRunner:
             if self._loaded is None:
                 self.validate_assets()
                 self._loaded = _MODEL_THREAD.submit(
-                    _load, self._source, self.checkpoint, self.device
+                    _load, self._source, self.checkpoint, self.device, self.accelerator
                 ).result()
 
     def iter_frames(self, path: Path, *, on_masks: MaskCallback | None = None) -> Iterator[Row]:
@@ -320,6 +395,7 @@ class PerframeRunner:
         self.prepare()
         predictor, net, prepare_image = self._module()
         pil: Any = importlib.import_module("PIL.Image")
+        torch: Any = importlib.import_module("torch")
         stream = predictor.ChunkStream(net, bf16=self.device.startswith("cuda"), graph=False)
         # Match the established 30 -> 60 Hz evaluation. Never inflate a sparse 5 Hz scan.
         stride = 2 if math.isclose(fps, _HALF_RATE, abs_tol=1.0) else 1
@@ -341,73 +417,76 @@ class PerframeRunner:
             ThreadPoolExecutor(_RESIZERS, "perframe-resize") as pool,
             closing(BackgroundReader(ready(pool))) as batches,
         ):
+            before: _Seen | None = None
             for shot, waiting in batches:
-                if prior_shot != shot:
-                    stream.reset()
-                    prior_shot = shot
                 prepared = [item.result() for item in waiting]
                 times = shown[passed : passed + len(prepared)] or [1] * len(prepared)
                 passed += len(prepared)
-                yield from self._infer(
-                    prepared,
-                    shot=shot,
-                    number=number,
-                    times=times,
+                step = _MODEL_THREAD.submit(
+                    self._step,
+                    torch.stack([picture for picture, _ in prepared]),
                     stride=stride,
                     stream=stream,
-                    on_masks=on_masks,
+                    new_shot=prior_shot != shot,
+                    wants_masks=on_masks is not None,
                 )
+                # The card goes on with these pictures while the ones before are written down.
+                if before is not None:
+                    yield from self._rows_of(before, on_masks)
+                answer = _COPY_THREAD.submit(_arrived, step)
+                before = _Seen(answer, [size for _, size in prepared], times, shot, number)
+                prior_shot = shot
                 number += sum(times)
+            if before is not None:
+                yield from self._rows_of(before, on_masks)
 
     def _step(
         self,
-        prepared: list[Any],
+        pictures: Any,  # noqa: ANN401
         *,
         stride: int,
         stream: Any,  # noqa: ANN401
+        new_shot: bool,
         wants_masks: bool,
-    ) -> tuple[dict[str, Any], Masks | None]:
-        """Run the network over one batch and bring what is used back from the card."""
+    ) -> _Sent:
+        """Run the network over one batch and start to bring back what is used."""
         predictor = self._module()[0]
         torch: Any = importlib.import_module("torch")
+        if new_shot:
+            stream.reset()
         with torch.inference_mode():
-            rgb = torch.stack([entry[0] for entry in prepared]).to(self.device)
+            rgb = pictures.to(self.device)
             if stride > 1:
                 rgb = rgb.repeat_interleave(stride, 0)
             output = stream.step(rgb[None])
-            values = {
-                key: output[key][0, ::stride].float().cpu() for key in (*predictor.USED, "anchor")
-            }
-            return values, _masks(output, stride) if wants_masks else None
+            values = {key: output[key][0, ::stride].float() for key in (*predictor.USED, "anchor")}
+            planes = _planes(output, stride) if wants_masks else {}
+            host, event = _sent({**values, **{f"mask {key}": v for key, v in planes.items()}})
+            return (
+                {key: host[key] for key in values},
+                {key: host[f"mask {key}"] for key in planes} if wants_masks else None,
+            ), event
 
-    def _infer(
-        self,
-        prepared: list[Any],
-        *,
-        shot: int,
-        number: int,
-        times: list[int],
-        stride: int,
-        stream: Any,  # noqa: ANN401
-        on_masks: MaskCallback | None,
-    ) -> Iterator[Row]:
-        """Run one batch and yield a row for every frame its pictures are shown in."""
+    def _rows_of(self, seen: _Seen, on_masks: MaskCallback | None) -> Iterator[Row]:
+        """Yield a row for every frame in which the pictures of one batch are shown."""
         predictor = self._module()[0]
-        values, masks = _MODEL_THREAD.submit(
-            self._step, prepared, stride=stride, stream=stream, wants_masks=on_masks is not None
-        ).result()
+        values, masks = seen.answer.result()
+        number = seen.number
         if masks is not None and on_masks is not None:
-            on_masks(number, {key: np.repeat(value, times, axis=0) for key, value in masks.items()})
-        for index, (_, size) in enumerate(prepared):
+            on_masks(
+                number,
+                {key: np.repeat(value, seen.times, axis=0) for key, value in masks.items()},
+            )
+        for index, size in enumerate(seen.sizes):
             data = {key: value[index] for key, value in values.items()}
             row = predictor.record(data, number, size)
             for person, anchor in zip(
                 row["people"], data["anchor"][data["person_valid"].bool()], strict=True
             ):
                 person["anchor"] = anchor.tolist()
-            row["shot"] = shot
+            row["shot"] = seen.shot
             yield row
             number += 1
-            for _ in range(times[index] - 1):
+            for _ in range(seen.times[index] - 1):
                 yield {**deepcopy(row), "frame": number}
                 number += 1

@@ -19,6 +19,8 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from .records import CourtFrame, CourtKeypoint
+
 Gray = NDArray[np.uint8]
 FEATURE_WIDTH = 1280
 MAXIMUM_FEATURES = 4000
@@ -36,6 +38,33 @@ MAXIMUM_DRIFT = 0.004
 PROBE_FRAMES = 5
 MINIMUM_POINTS = 4
 FEATURE_COLUMNS = 128
+COURT_CONFIDENCE = 0.95
+COURT_ANCHORS = (
+    (0.0, 0.0),
+    (6.0, 0.0),
+    (9.0, 0.0),
+    (12.0, 0.0),
+    (18.0, 0.0),
+    (18.0, 9.0),
+    (12.0, 9.0),
+    (9.0, 9.0),
+    (6.0, 9.0),
+    (0.0, 9.0),
+)
+
+
+def _court_points() -> tuple[tuple[float, float], ...]:
+    """Return the ten anchors around the court, then five points between each two of them."""
+    points = list(COURT_ANCHORS)
+    for first, second in zip(COURT_ANCHORS, COURT_ANCHORS[1:] + COURT_ANCHORS[:1], strict=True):
+        start, end = np.asarray(first, np.float64), np.asarray(second, np.float64)
+        for step in range(1, 6):
+            x, y = start + (end - start) * (step / 6.0)
+            points.append((float(x), float(y)))
+    return tuple(points)
+
+
+COURT60_WORLD_XY = _court_points()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +117,27 @@ def project(matrix: NDArray[np.float64], points: NDArray[np.float64]) -> NDArray
     mapped = np.column_stack([points, np.ones(len(points))]) @ matrix.T
     depth = mapped[:, 2:]
     return np.where(depth > 1e-9, mapped[:, :2] / np.where(depth > 1e-9, depth, 1.0), np.nan)  # noqa: PLR2004
+
+
+def fixed_court_frame(
+    match: CourtMatch, frame_index: int, *, width: int, height: int
+) -> CourtFrame:
+    """Report the measured court of a recognized camera; points outside the picture stay empty."""
+    positions = project(match.court_to_image, np.asarray(COURT60_WORLD_XY, dtype=np.float64))
+    return CourtFrame(
+        frame_index=frame_index,
+        available=True,
+        keypoints=tuple(
+            CourtKeypoint(
+                index=index,
+                frame_pos_px=(float(x) * width, float(y) * height) if visible else None,
+                confidence=COURT_CONFIDENCE if visible else 0.0,
+                world_pos_m=COURT60_WORLD_XY[index],
+            )
+            for index, (x, y) in enumerate(positions)
+            for visible in [0.0 <= x <= 1.0 and 0.0 <= y <= 1.0]
+        ),
+    )
 
 
 def background_features(

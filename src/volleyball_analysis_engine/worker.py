@@ -32,12 +32,12 @@ from .config import Settings
 from .court_finder import RECIPE as COURT_FIND_RECIPE
 from .court_finder import CourtFinder, build_court_artifact
 from .fixed_court import FixedCourtLibrary, marked_court
+from .give_back import give_back_memory
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
 from .jersey_numbers import JerseyNumberFinder
 from .mono_ball import MonoBall
-from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
-from .perframe_provider import PerframeObservationProvider, motion_recorder
+from .perframe_provider import PerframeObservationProvider
 from .perframe_runner import PerframeRunner
 from .pipeline import AnalysisPipeline, PipelineConfig
 from .rally_scan import (
@@ -57,8 +57,7 @@ from .reid_feature_job import (
     SportsOsnetCropEncoder,
     build_reid_feature_artifacts,
 )
-from .unified_perception import UnifiedPerception
-from .unified_provider import UnifiedObservationProvider
+from .separate_runner import SeparateRunner
 
 
 def match_bank_descriptor_artifacts(
@@ -109,6 +108,7 @@ def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
                 await work
         finally:
             await asyncio.to_thread(shutil.rmtree, context.workspace, ignore_errors=True)
+            await asyncio.to_thread(give_back_memory)
 
     return run
 
@@ -613,21 +613,22 @@ async def run_provider_work_worker(settings: Settings) -> None:
         await context.complete(result_schema_version="1.0.0", artifacts=list(result.artifacts))
 
     scan_runner = (
-        _perframe_runner(settings)
+        # Five pictures a second need no speed, but the memory of the card is shared.
+        PerframeRunner(
+            settings.perframe_root,
+            device=settings.device,
+            batch_size=settings.perframe_batch_size,
+        )
         if settings.rally_scan_enabled and settings.role != "analysis"
         else None
     )
     if scan_runner is not None:
         scan_runner.validate_assets()
-    rally_scanner = (
-        RallyScanner(scan_runner, batch_size=settings.rally_scan_batch_size)
-        if scan_runner is not None
-        else None
-    )
+    rally_scanner = RallyScanner(scan_runner) if scan_runner is not None else None
     court_finder = CourtFinder(scan_runner, FixedCourtLibrary.load(settings.fixed_court_root))
 
     async def handle_rally_scan(context: ProviderWorkContext) -> None:
-        if rally_scanner is None:
+        if rally_scanner is None or scan_runner is None:
             message = "rally scan handler was invoked while the capability is disabled"
             raise RuntimeError(message)
         request = RallyScanJobRequest.model_validate(context.work.request)
@@ -680,7 +681,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
 
         # A match that is followed live cannot wait for a whole rally analysis. The scan is small
         # and has its own copy of the model, so both run side by side.
-        rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        try:
+            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        finally:
+            # It is still for most of a match, and the analysis needs that memory.
+            await asyncio.to_thread(scan_runner.rest)
         await context.complete(
             result_schema_version="1.0.0",
             artifacts=[build_rally_scan_artifact(request, rallies)],
@@ -745,75 +750,22 @@ async def run_split_workers(settings: Settings) -> None:
             await child.wait()
 
 
-def _perframe_runner(settings: Settings) -> PerframeRunner:
-    return PerframeRunner(
-        settings.perframe_root, device=settings.device, batch_size=settings.perframe_batch_size
-    )
-
-
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
     """Build the single model pipeline shared by online and offline entrypoints."""
-    court_library = FixedCourtLibrary.load(settings.fixed_court_root)
-    if settings.analysis_model in {"perframe", "unified"}:
-        detector: PerframeObservationProvider | UnifiedObservationProvider
-        if settings.analysis_model == "perframe":
-            runner = _perframe_runner(settings)
-            detector = PerframeObservationProvider(
-                runner, motion_recorder(runner, settings.motion_spool)
-            )
-        else:
-            detector = UnifiedObservationProvider(
-                UnifiedPerception(
-                    settings.rally_scan_root,
-                    device=settings.device,
-                    batch_size=settings.unified_batch_size,
-                ),
-                smp_root=settings.smp_root,
-                osnet_checkpoint=settings.osnet_checkpoint,
-                device=settings.device,
-                detector_threshold=settings.detector_threshold,
-                warmup=settings.multitask_warmup,
-                local_tracker=settings.local_tracker,
-                local_sam3_enabled=settings.local_sam3_enabled,
-                local_sam3_python=settings.local_sam3_python,
-                local_sam3_bridge=settings.local_sam3_bridge,
-                local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
-                pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
-                pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
-                court_library=court_library,
-            )
-        mono = (
-            MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
-        )
-        if mono is not None:
-            mono.validate_assets()
-        numbers = (
-            JerseyNumberFinder(settings.number_reader_weights, device=settings.device)
-            if settings.number_reader_weights.is_file()
-            else None
-        )
-        return AnalysisPipeline(detector, PipelineConfig(), mono, numbers)
-    provider = VolleyballMultitaskObservationProvider(
-        sdk_root=settings.multitask_sdk_root,
-        checkpoint=settings.multitask_checkpoint,
-        config=settings.multitask_config,
-        smp_root=settings.smp_root,
-        osnet_checkpoint=settings.osnet_checkpoint,
+    runner = SeparateRunner(
+        settings.motion_spool,
+        root=settings.perframe_root,
         device=settings.device,
-        detector_threshold=settings.detector_threshold,
-        batch_size=settings.multitask_batch_size,
-        reid_every=settings.reid_every,
-        fp16=settings.multitask_fp16,
-        warmup=settings.multitask_warmup,
-        local_tracker=(
-            "deep_eiou" if settings.local_tracker == "model" else settings.local_tracker
-        ),
-        local_sam3_enabled=settings.local_sam3_enabled,
-        local_sam3_python=settings.local_sam3_python,
-        local_sam3_bridge=settings.local_sam3_bridge,
-        local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
-        pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
-        pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
-        court_library=court_library,
+        batch_size=settings.perframe_batch_size,
+        accelerator=settings.perframe_accelerator,
     )
-    return AnalysisPipeline(provider, PipelineConfig())
+    provider = PerframeObservationProvider(runner, runner)
+    mono = MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
+    if mono is not None:
+        mono.validate_assets()
+    numbers = (
+        JerseyNumberFinder(settings.number_reader_weights, device=settings.device)
+        if settings.number_reader_weights.is_file()
+        else None
+    )
+    return AnalysisPipeline(provider, PipelineConfig(), mono, numbers)

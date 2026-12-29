@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
     [string]$AssetsRoot,
-    [string]$MultitaskCheckpointUrl = $env:VOLLYAI_MULTITASK_CHECKPOINT_URL,
     [string]$OsnetUrl = $env:VOLLYAI_OSNET_URL,
     [string]$DinoUrl = $env:VOLLYAI_DINO_URL,
     [ValidateSet("cu130", "cpu")][string]$TorchBackend = "cu130",
@@ -40,9 +39,6 @@ try {
         "run", "--no-sync", "python", "scripts/download_worker_models.py",
         "--assets-root", $assetsPath
     )
-    if ($MultitaskCheckpointUrl) {
-        $downloadArguments += @("--multitask-checkpoint-url", $MultitaskCheckpointUrl)
-    }
     if ($OsnetUrl) { $downloadArguments += @("--osnet-url", $OsnetUrl) }
     if ($DinoUrl) { $downloadArguments += @("--dino-url", $DinoUrl) }
     if ($WithReid) {

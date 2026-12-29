@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -14,7 +15,7 @@ import pytest
 
 from volleyball_analysis_engine import perframe_runner
 from volleyball_analysis_engine.background_reader import BackgroundReader
-from volleyball_analysis_engine.perframe_runner import Image, Masks, PerframeRunner, Row
+from volleyball_analysis_engine.perframe_runner import Image, Masks, PerframeRunner, Row, once
 
 
 def test_validation_does_not_load_weights(tmp_path: Path) -> None:
@@ -89,7 +90,10 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PerframeRunner:
     net = object()
     loads: list[Path] = []
 
-    def load(root: Path, checkpoint: Path, device: str) -> tuple[Any, Any, Any]:
+    def load(
+        root: Path, checkpoint: Path, device: str, accelerator: Path | None
+    ) -> tuple[Any, Any, Any]:
+        assert accelerator is None
         assert root == source
         assert device == "cpu"
         assert checkpoint == source / "weights/e30.pt"
@@ -178,3 +182,48 @@ def test_a_broken_film_is_reported_and_a_reader_that_is_left_early_stops() -> No
     assert next(iter(endless)) == 0
     endless.close()
     assert not endless.running
+
+
+def test_only_full_batches_run_compiled() -> None:
+    """Another size would be compiled anew in the middle of a match."""
+
+    def plain(_: object) -> str:
+        return "plain"
+
+    def compiled(_: object) -> str:
+        return "compiled"
+
+    torch = SimpleNamespace(compile=Mock(return_value=compiled))
+    forward = perframe_runner.for_full_batches(plain, torch)
+    full = np.zeros(perframe_runner.FULL_BATCH)
+    assert forward(full) == "compiled"
+    assert forward([full, np.zeros(1)]) == "compiled"
+    assert forward(np.zeros(3)) == "plain"
+    torch.compile.assert_called_once_with(plain, dynamic=False)
+
+
+def test_a_repeated_picture_is_looked_at_once() -> None:
+    """The copies are only counted; a still film is looked at again now and then."""
+    pictures = [np.zeros((360, 640, 3), np.uint8) for _ in range(3)]
+    pictures[1][100:200, 100:200] = 200
+    pictures[2][100:200, 300:400] = 200
+    shown: list[int] = []
+    film = [pictures[0], pictures[1], pictures[1], pictures[2]]
+    assert len(list(once(film, shown))) == 3
+    assert shown == [1, 2, 1]
+    shown.clear()
+    assert len(list(once([pictures[0]] * 7, shown))) == 3
+    assert shown == [3, 3, 1]
+
+
+def test_a_ball_alone_in_a_still_hall_moves_the_picture() -> None:
+    """Noise all over is a repeated picture, one small spot that changes is not."""
+    noise = np.random.default_rng(0)
+    still = np.full((360, 640, 3), 90, np.uint8)
+    film = [still.copy() for _ in range(3)]
+    for y, x in zip(noise.integers(0, 360, 150), noise.integers(0, 640, 150), strict=True):
+        film[1][y, x] = 130
+    cv2.circle(film[2], (300, 200), 6, (240, 240, 240), -1)
+    shown: list[int] = []
+    assert len(list(once(film, shown))) == 2
+    assert shown == [2, 1]

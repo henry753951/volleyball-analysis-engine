@@ -1,9 +1,10 @@
-"""Find provisional rally boundaries from sparse per-frame ball and player observations."""
+"""Look at continuous media a few times a second and find the rallies in it."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
@@ -19,6 +20,10 @@ from volleyball_monitoring_ai import RallyScanJobRequest, RallyScanResult
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
 
 from .background_reader import BackgroundReader
+from .rally_finder import find_play
+from .rally_signs import ball_place, sample_signs
+
+LOGGER = logging.getLogger(__name__)
 
 # Existing server namespace for player/ball proposals, independent of model weights.
 RECIPE = "rally-scan/player-ball-temporal-v1"
@@ -26,18 +31,11 @@ RATE_HZ = 5
 STEP_US = 1_000_000 // RATE_HZ
 SAMPLE_SIZE = (1280, 720)
 REMEMBERED_SEGMENTS = 600
-MIN_PLAYERS = 4
-MIN_SCORE = 0.5
-MIN_FLIGHT_SAMPLES = 3
-MIN_RETURN_SAMPLES = 2
-MIN_TRAVEL = 0.04
-MAX_OCCLUSION_US = 1_800_000
-REPLAY_WINDOW_US = 12_000_000
-JOIN_GAP_US = 2_000_000
-LEAD_US = 1_400_000
-TAIL_US = 1_200_000
-LIVE_PHASES = frozenset({"serve", "receive", "set", "spike", "block", "off the body"})
-PLAY_SKILLS = frozenset({"receiving", "setting", "spiking", "blocking"})
+LOST_END_US = 1_000_000
+CONTEXT_SAMPLES = 40
+"""Samples that the model sees together: a serve or a pause is told by what surrounds it."""
+LEAD_US = 1_200_000
+TAIL_US = 900_000
 Progress = Callable[[float, str], None]
 
 
@@ -70,16 +68,11 @@ class Sample:
 
 @dataclass(frozen=True, slots=True)
 class Observation:
-    """Cache only the sparse play cues, never the image, player IDs or skeletons."""
+    """The signs of play of one sample. Neither the image nor who the players are is kept."""
 
     time_us: int
-    strike: bool = False
-    phase: str = ""
-    score: float = 0.0
-    x: float = 0.0
-    y: float = 0.0
-    cut: bool = False
-    court: bool = False
+    signs: tuple[float, ...]
+    ball: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,124 +84,29 @@ class RallyCandidate:
     confidence: float
 
 
-def observation(time_us: int, row: dict[str, Any], *, cut: bool = False) -> Observation:
-    """Require a visible team and a live ball. A group serve label can persist during a break."""
-    players = [p for p in row["people"] if p.get("role") == "player"]
-    if len(players) < MIN_PLAYERS:
-        return Observation(time_us, cut=cut)
-    strike = any(
-        p.get("detail") in {"serve", "serve run-up"} or p.get("skill") in PLAY_SKILLS
-        for p in players
-    )
-    ball = row.get("ball")
-    if ball and ball.get("phase") in LIVE_PHASES and MIN_SCORE <= ball["score"] <= 1:
-        x, y = ball["center"]
-        width, height = SAMPLE_SIZE
-        if 0 <= x <= width and 0 <= y <= height:
-            return Observation(
-                time_us,
-                strike,
-                ball["phase"],
-                ball["score"],
-                x / width,
-                y / height,
-                cut,
-                row.get("court_homography") is not None,
-            )
-    return Observation(time_us, strike, cut=cut)
-
-
-def _candidate(
-    flight: list[Observation], *, strike: bool, start_us: int, end_us: int
-) -> RallyCandidate | None:
-    """Reject stationary balls, isolated flashes and balls being returned between points."""
-    if len(flight) < MIN_FLIGHT_SAMPLES:
-        return None
-    if not strike and sum(item.phase != "serve" for item in flight) < MIN_RETURN_SAMPLES:
-        return None
-    x, y = [item.x for item in flight], [item.y for item in flight]
-    if max(max(x) - min(x), max(y) - min(y)) < MIN_TRAVEL:
-        return None
-    begin = max(start_us, flight[0].time_us - LEAD_US)
-    finish = min(end_us, flight[-1].time_us + TAIL_US)
-    if finish <= begin:
-        return None
-    # This is the mean observed ball confidence, not a calibrated boundary probability.
-    return RallyCandidate(begin, finish, sum(item.score for item in flight) / len(flight))
-
-
-@dataclass(frozen=True, slots=True)
-class _Exchange:
-    candidate: RallyCandidate
-    wide: bool
-    samples: int
-
-
-def _append_exchange(
-    accepted: list[_Exchange], found: RallyCandidate, flight: list[Observation], shot_start: int
-) -> None:
-    """Suppress close-up replays and bridge long ball loss within an uninterrupted wide shot."""
-    count = len(flight)
-    wide = sum(item.court for item in flight) * 2 >= count
-    if accepted and accepted[-1].wide:
-        prior = accepted[-1]
-        gap = found.start_us - prior.candidate.end_us
-        # A feed without court calibration must still be able to propose rallies.
-        if not wide and gap < REPLAY_WINDOW_US:
-            return
-        if (
-            wide
-            and prior.candidate.start_us >= shot_start
-            and gap <= JOIN_GAP_US
-            and flight[0].phase != "serve"
-        ):
-            score = (prior.candidate.confidence * prior.samples + found.confidence * count) / (
-                prior.samples + count
-            )
-            found = RallyCandidate(prior.candidate.start_us, found.end_us, score)
-            accepted.pop()
-            count += prior.samples
-    accepted.append(_Exchange(found, wide, count))
-
-
 def find_rallies(
     observations: Sequence[Observation], *, start_us: int, end_us: int
 ) -> list[RallyCandidate]:
-    """Bridge brief occlusions, but never carry play through a cut or unobserved media."""
-    accepted: list[_Exchange] = []
-    flight: list[Observation] = []
-    recent_strike: int | None = None
-    strike = False
-    previous: int | None = None
-    shot_start = start_us
-
-    def flush(upper: int) -> None:
-        nonlocal strike
-        lower = max(shot_start, accepted[-1].candidate.end_us) if accepted else shot_start
-        found = _candidate(flight, strike=strike, start_us=lower, end_us=upper)
-        if found:
-            _append_exchange(accepted, found, flight, shot_start)
-        flight.clear()
-        strike = False
-
-    for item in observations:
-        t = item.time_us
-        if not start_us <= t < end_us:
+    """Read every unbroken stretch at once; play is never carried through unobserved media."""
+    inside = [item for item in observations if start_us <= item.time_us < end_us]
+    found: list[RallyCandidate] = []
+    begin = 0
+    for index in range(1, len(inside) + 1):
+        if index < len(inside) and inside[index].time_us - inside[index - 1].time_us <= 2 * STEP_US:
             continue
-        if previous is not None and (item.cut or t - previous > 2 * STEP_US):
-            flush(min(t, previous + STEP_US))
-            recent_strike, shot_start = None, t
-        elif flight and t - flight[-1].time_us > MAX_OCCLUSION_US:
-            flush(t)
-        previous = t
-        if item.strike:
-            recent_strike = t
-        if item.phase:
-            flight.append(item)
-            if recent_strike is not None and t - recent_strike <= LEAD_US:
-                strike = True
-    flush(end_us)
-    return [entry.candidate for entry in accepted]
+        stretch, begin = inside[begin:index], index
+        lower = max(stretch[0].time_us, found[-1].end_us if found else start_us)
+        upper = min(end_us, stretch[-1].time_us + STEP_US)
+        for rally in find_play(
+            np.asarray([item.time_us / 1e6 for item in stretch]),
+            np.asarray([item.signs for item in stretch]),
+            [item.ball for item in stretch],
+        ):
+            first = max(lower, stretch[rally.first].time_us - LEAD_US)
+            last = min(upper, stretch[rally.last].time_us + TAIL_US)
+            found.append(RallyCandidate(first, last, rally.confidence))
+            lower = last
+    return found
 
 
 def sample_frames(segments: Iterable[SourceSegment]) -> Iterator[Sample]:
@@ -251,25 +149,17 @@ def sample_frames(segments: Iterable[SourceSegment]) -> Iterator[Sample]:
 class RallyScanner:
     """Scan continuous media with the same host runner as the full analysis."""
 
-    def __init__(self, runner: SampleRunner, *, batch_size: int = 8) -> None:
+    def __init__(self, runner: SampleRunner) -> None:
         """Share weights, keeping independent temporal state in each short sample sequence."""
-        if batch_size < 1:
-            message = "rally scan batch size must be positive"
-            raise ValueError(message)
         self.runner = runner
-        self.batch_size = batch_size
         self._seen: OrderedDict[tuple[str, int], list[Observation]] = OrderedDict()
 
     def observe(self, frames: Sequence[Sample]) -> list[Observation]:
         """Keep sample times independent of the runner's batch-local frame and shot IDs."""
         rows = self.runner.sample_frames([item.image for item in frames], fps=RATE_HZ)
         return [
-            observation(
-                frame.time_us,
-                row,
-                cut=index > 0 and rows[index - 1].get("shot") != row.get("shot"),
-            )
-            for index, (frame, row) in enumerate(zip(frames, rows, strict=True))
+            Observation(frame.time_us, tuple(sample_signs(row)), ball_place(row))
+            for frame, row in zip(frames, rows, strict=True)
         ]
 
     def has_seen(self, key: str, start_us: int) -> bool:
@@ -283,11 +173,15 @@ class RallyScanner:
             self._seen.move_to_end(key)
             return self._seen[key]
         observations: list[Observation] = []
-        batches = batched(sample_frames([segment]), self.batch_size)
+        batches = batched(sample_frames([segment]), CONTEXT_SAMPLES)
         with closing(BackgroundReader(batches)) as reader:
             for batch in reader:
                 observations.extend(self.observe(batch))
-        if key is not None:
+        last_us = observations[-1].time_us if observations else segment.start_us
+        if segment.end_us - last_us > LOST_END_US:
+            LOGGER.warning("%s ends %.1f s early", segment.key, (segment.end_us - last_us) / 1e6)
+        elif key is not None:
+            # A file that could be read only in part is opened again the next time.
             self._seen[key] = observations
             while len(self._seen) > REMEMBERED_SEGMENTS:
                 self._seen.popitem(last=False)

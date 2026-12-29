@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
+from volleyball_analysis_engine import track_repair
 from volleyball_analysis_engine.track_repair import repair_shot
 
 FPS = 60.0
@@ -77,3 +80,24 @@ def test_nobody_walks_through_the_net() -> None:
     rows = shot(60, lambda f: [person(4, 900, court=-1.0) if f < 30 else person(4, 910, court=1.0)])
     repair_shot(rows, FPS)
     assert tracks(rows) == [[1]] * 30 + [[2]] * 30
+
+
+def test_a_server_whom_the_model_calls_a_line_judge_stays() -> None:
+    """Whoever serves plays; who only stands there does not."""
+
+    def people(frame: int) -> list[dict[str, Any]]:
+        server = person(3, 300, "line judge", -9.5)
+        server["detail"] = "serve" if frame > 25 else "ready"
+        return [server, {**person(4, 1500, "line judge", 9.5), "detail": "ready"}]
+
+    rows = shot(40, people)
+    repair_shot(rows, FPS)
+    assert [p["id"] for p in rows[0]["players"]] == [3]
+
+
+def test_a_restless_tracker_does_not_fill_the_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a table of all links the cheapest ones are taken, one after the other."""
+    monkeypatch.setattr(track_repair, "LARGEST_TABLE", 10)
+    rows = shot(60, lambda f: [person(1, 500), person(10 + f // 3, 900 + 2 * f)])
+    repair_shot(rows, FPS)
+    assert tracks(rows) == [[1, 2]] * 60

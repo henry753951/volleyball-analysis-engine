@@ -14,6 +14,7 @@ from dataclasses import replace
 from itertools import groupby
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any, Protocol
 
@@ -21,10 +22,10 @@ import numpy as np
 from numpy.typing import NDArray
 from volleyball_monitoring_ai import AIJobRequest
 
-from .fixed_court import CourtMatch, project
+from .court_roster import settle_shot
+from .fixed_court import COURT60_WORLD_XY, CourtMatch, fixed_court_frame, project
 from .geometry import COURT_HEIGHT_M, COURT_WIDTH_M
 from .inference import InferenceResult, ProgressReporter, normalize_frame_bbox
-from .multitask_provider import COCO17_KEYPOINT_COUNT, COURT60_WORLD_XY, fixed_court_frame
 from .records import (
     ActionObservation,
     BallObservation,
@@ -43,6 +44,7 @@ type Matrix = NDArray[np.float64]
 SOURCE = "perframe-v2"
 MAX_TRACK = 65_534
 MISSING = (-1.0, -1.0, -1.0)
+COCO17_KEYPOINT_COUNT = 17
 MIN_JOINTS = 4
 JOINT_THRESHOLD = 0.3
 DETAIL_SCORE = 0.8
@@ -227,8 +229,9 @@ def _repaired(rows: list[Row], fps: float) -> list[dict[str, int]]:
     tracks: list[dict[str, int]] = []
     following = 1
     for _shot, group in groupby(rows, key=lambda row: row.get("shot")):
-        first = following
-        following = repair_shot(list(group), fps, first)
+        first, shot = following, list(group)
+        repair_shot(shot, fps, first)
+        following = settle_shot(shot, fps, first)
         tracks.append({str(track): track for track in range(first, following)})
     return tracks
 
@@ -322,7 +325,19 @@ class MotionRecorder(Protocol):
         ...
 
 
-def motion_recorder(runner: _Runner, spool: Path | None) -> MotionRecorder | None:
+class MovableRecorder(MotionRecorder, Protocol):
+    """A recording that begins in one process and ends in another."""
+
+    def hand_over(self, job: AIJobRequest) -> Any:  # noqa: ANN401
+        """Give up a recording that another process will finish; return what it needs for that."""
+        ...
+
+    def take_over(self, state: Any, rows: list[Row]) -> None:  # noqa: ANN401
+        """Go on with a recording from another process; `rows` are those of this one."""
+        ...
+
+
+def motion_recorder(runner: _Runner, spool: Path | None) -> MovableRecorder | None:
     """Load an operator-mounted adapter only on an explicitly configured host."""
     if spool is None:
         return None
@@ -349,6 +364,7 @@ class PerframeObservationProvider:
         self.recorder = recorder
         self.checkpoint = runner.checkpoint
         self._digest: str | None = None
+        self._card = Lock()
 
     def validate_assets(self) -> None:
         """Verify the host dependencies and checkpoint before taking a lease."""
@@ -376,7 +392,10 @@ class PerframeObservationProvider:
         report: ProgressReporter,
         court: CourtMatch | None = None,
     ) -> InferenceResult:
-        """Consume exactly one observation per canonical frame."""
+        """Consume exactly one observation per canonical frame.
+
+        One clip at a time has the card. What follows needs no card, so the next clip starts then.
+        """
         started = perf_counter()
         self.prepare(report)
         ready = perf_counter()
@@ -401,8 +420,12 @@ class PerframeObservationProvider:
                 yield row
 
         try:
+            with self._card:
+                begun = perf_counter()
+                rows = list(observe())
+            watched = perf_counter()
             result = rows_to_inference(
-                observe(), width=video.width, height=video.height, fps=fps, court=court
+                rows, width=video.width, height=video.height, fps=fps, court=court
             )
             if result.frame_count != count:
                 message = f"decoded frame count mismatch: job={count}, decoded={result.frame_count}"
@@ -417,7 +440,6 @@ class PerframeObservationProvider:
         finally:
             if recorder:
                 recorder.discard(job)
-        elapsed = perf_counter() - ready
         result.metadata.update(
             checkpoint_sha256=self._digest,
             person_pose_recipe={
@@ -430,7 +452,9 @@ class PerframeObservationProvider:
             },
             timing={
                 "model_load_seconds": ready - started,
-                "clip_inference_seconds": elapsed,
+                "queue_seconds": begun - ready,
+                "clip_inference_seconds": watched - begun,
+                "finish_seconds": perf_counter() - watched,
                 "frames": count,
                 "source_fps": fps,
             },

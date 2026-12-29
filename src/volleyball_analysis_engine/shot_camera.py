@@ -10,7 +10,7 @@ order keeps the axes right-handed; the wire format uses (along, across).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import cv2
@@ -47,6 +47,9 @@ class ShotCamera:
     rotation: Array
     principal: Array
     error_px: float
+    keys: NDArray[np.int64] | None = None
+    poses: Array | None = None
+    """The frames that were solved, and focal length and turning there; between them it glides."""
 
     def at(self, frame: int) -> tuple[Array, Array]:
         """Return the intrinsic matrix and the world-to-camera rotation nearest to a frame."""
@@ -60,6 +63,19 @@ class ShotCamera:
             np.float64,
         )
         return intrinsic, self.rotation[index]
+
+    def at_times(self, clock: Array) -> ShotCamera:
+        """Glide between the solved frames by the time at which pictures were taken."""
+        if self.keys is None or self.poses is None:
+            return self
+        taken, known = clock[self.frames], clock[self.keys]
+        glide = [np.interp(taken, known, self.poses[:, axis]) for axis in range(4)]
+        dense = np.asarray(np.column_stack(glide), np.float64)
+        return replace(
+            self,
+            focal=np.exp(dense[:, 0]),
+            rotation=cast("Array", rotation_type.from_rotvec(dense[:, 1:]).as_matrix()),
+        )
 
     def floor(self, frame: int, point: tuple[float, float]) -> Array:
         """Project a picture point onto the floor in world metres."""
@@ -155,9 +171,17 @@ def _sparsity(sizes: list[int]) -> Any:  # noqa: ANN401
 
 
 def solve_shot_camera(
-    courts: Mapping[int, CourtFrame], *, width: int, height: int, fps: float
+    courts: Mapping[int, CourtFrame],
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    clock: Array | None = None,
 ) -> ShotCamera | None:
-    """Fit one camera position and smooth turning and zooming to the court points."""
+    """Fit one camera position and smooth turning and zooming to the court points.
+
+    `clock` says when each frame was taken: a camera does not turn while a picture is repeated.
+    """
     principal = np.asarray([width / 2, height / 2], np.float64)
     frames, worlds, pictures = _observations(courts, width, height)
     starts = _starting_poses(frames, worlds, pictures, principal, KEYFRAME_SECONDS * fps)
@@ -197,8 +221,8 @@ def solve_shot_camera(
     )
     solution = np.asarray(fitted.x, np.float64)
     rows = solution[3:].reshape(count, 4)
-    times = frames[keys]
-    dense = np.column_stack([np.interp(frames, times, rows[:, axis]) for axis in range(4)])
+    taken = np.asarray(frames, np.float64) if clock is None else clock[frames]
+    dense = np.column_stack([np.interp(taken, taken[keys], rows[:, axis]) for axis in range(4)])
     errors = [
         float(np.median(np.linalg.norm(project(solution[:3], item, world) - picture, axis=1)))
         for item, world, picture in zip(dense, worlds, pictures, strict=True)
@@ -213,4 +237,6 @@ def solve_shot_camera(
         rotation=cast("Array", rotation_type.from_rotvec(dense[:, 1:]).as_matrix()),
         principal=principal,
         error_px=error,
+        keys=frames[keys],
+        poses=rows,
     )

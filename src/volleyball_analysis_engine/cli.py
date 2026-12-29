@@ -6,7 +6,10 @@ import argparse
 import asyncio
 import json
 import logging
+import multiprocessing
+import os
 import shutil
+import signal
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -22,30 +25,14 @@ from volleyball_monitoring_ai import (
 )
 
 from .config import Settings
-from .multitask_provider import VolleyballMultitaskObservationProvider
+from .perframe_provider import PerframeObservationProvider
 from .worker import build_pipeline, run_worker
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="volleyball-analysis")
     subcommands = parser.add_subparsers(dest="command", required=True)
-    worker = subcommands.add_parser(
-        "worker", help="connect to the central system and process leased jobs"
-    )
-    sam3_group = worker.add_mutually_exclusive_group()
-    sam3_group.add_argument(
-        "--enable-local-sam3",
-        dest="local_sam3_enabled",
-        action="store_true",
-        default=None,
-        help="enable selective SAM3 correction after DeepEIOU tracking",
-    )
-    sam3_group.add_argument(
-        "--disable-local-sam3",
-        dest="local_sam3_enabled",
-        action="store_false",
-        help="keep DeepEIOU Local IDs without selective SAM3 correction",
-    )
+    subcommands.add_parser("worker", help="connect to the central system and process leased jobs")
     offline = subcommands.add_parser("offline", help="infer one local clip without network access")
     offline.add_argument("--job", type=Path, required=True)
     offline.add_argument("--clip", type=Path, required=True)
@@ -70,8 +57,9 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     arguments = _parser().parse_args(argv)
-    settings = _settings_from_arguments(arguments)
+    settings = Settings()
     if arguments.command == "worker":
+        signal.signal(signal.SIGTERM, _end)
         asyncio.run(run_worker(settings))
         return
     if arguments.command == "offline":
@@ -81,18 +69,20 @@ def main(argv: list[str] | None = None) -> None:
         _doctor(settings, arguments.clip, load_models=arguments.load_models)
 
 
+def _end(_signal: int, _frame: object) -> None:
+    """Stop at once; what is being worked on is offered again.
+
+    Nothing else ends the first process of a container, so that every restart used to wait two
+    minutes until it was killed.
+    """
+    for process in multiprocessing.active_children():
+        process.terminate()
+    os._exit(0)
+
+
 def worker_main() -> None:
     """Run the Provider Work worker console entrypoint."""
     main(["worker", *sys.argv[1:]])
-
-
-def _settings_from_arguments(arguments: argparse.Namespace) -> Settings:
-    """Load environment settings and apply explicit worker CLI overrides."""
-    settings = Settings()
-    local_sam3_enabled = getattr(arguments, "local_sam3_enabled", None)
-    if local_sam3_enabled is not None:
-        settings = settings.model_copy(update={"local_sam3_enabled": local_sam3_enabled})
-    return settings
 
 
 async def _run_offline(settings: Settings, arguments: argparse.Namespace) -> None:
@@ -153,8 +143,8 @@ async def _run_offline(settings: Settings, arguments: argparse.Namespace) -> Non
 def _doctor(settings: Settings, clip: Path | None, *, load_models: bool) -> None:
     pipeline = build_pipeline(settings)
     provider = pipeline.provider
-    if not isinstance(provider, VolleyballMultitaskObservationProvider):
-        raise TypeError("doctor requires the Volleyball multitask observation provider")
+    if not isinstance(provider, PerframeObservationProvider):
+        raise TypeError("doctor requires the per-frame observation provider")
     provider.validate_assets()
     report: dict[str, Any] = {
         "assets": "ok",

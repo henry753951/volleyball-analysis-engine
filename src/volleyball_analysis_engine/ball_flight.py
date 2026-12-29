@@ -8,7 +8,7 @@ the ball at that moment, so the two arcs may be separated by a short gap in the 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import numpy as np
@@ -161,8 +161,12 @@ def detect_flight_contacts(
     fps: float,
     aspect_ratio: float = 16 / 9,
     config: FlightConfig | None = None,
+    times: NDArray[np.float64] | None = None,
 ) -> list[ContactProposal]:
-    """Return ordered contact proposals strictly inside the given frames."""
+    """Return ordered contact proposals strictly inside the given frames.
+
+    `times` says when each frame was taken, for films that repeat pictures.
+    """
     options = config or FlightConfig()
     samples = [
         ball
@@ -171,15 +175,23 @@ def detect_flight_contacts(
     ]
     if len(samples) < 2 * options.minimum_samples:
         return []
-    times = np.asarray([ball.frame_index / fps for ball in samples], dtype=np.float64)
+    taken = np.asarray(
+        [ball.frame_index / fps if times is None else times[ball.frame_index] for ball in samples],
+        dtype=np.float64,
+    )
     points = np.asarray([ball.frame_pos for ball in samples], dtype=np.float64)
-    flights = _split(times, points * [aspect_ratio, 1.0], options, fps)
+    flights = _split(taken, points * [aspect_ratio, 1.0], options, fps)
     found = [
         contact
         for before, after in pairwise(flights.segments)
         if (contact := _contact(flights, before, after, options, fps)) is not None
         and start_frame < contact.frame_index < end_frame
     ]
+    if times is not None:
+        found = [
+            replace(item, frame_index=int(np.argmin(np.abs(times - item.frame_index / fps))))
+            for item in found
+        ]
     selected: list[ContactProposal] = []
     for contact in sorted(found, key=lambda item: (-item.confidence, item.frame_index)):
         spacing = options.minimum_spacing_seconds * fps

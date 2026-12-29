@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,8 @@ from volleyball_analysis_engine.records import (
 
 class FakeProvider:
     """In-memory model boundary used only by unit tests."""
+
+    source_name = "fake"
 
     def infer(
         self,
@@ -343,6 +346,20 @@ def test_provider_work_base_analysis_does_not_build_or_publish_reid_bank(
     assert "reid" not in result.bundle.domain.extensions
     assert "fixed_roster_reid" not in result.bundle.domain.extensions
     assert result.evidence.manifest.analysis_run_id == result.bundle.domain.analysis_id
+
+
+def test_debug_files_hold_every_frame_and_are_named_in_the_manifest(tmp_path: Path) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"unit-test")
+
+    AnalysisPipeline(FakeProvider()).analyze(job(), clip, artifact_dir=tmp_path / "debug")
+
+    manifest = json.loads((tmp_path / "debug/inference-manifest.json").read_text())
+    lines = {
+        name: len((tmp_path / "debug" / file).read_text().splitlines())
+        for name, file in manifest["files"].items()
+    }
+    assert lines == {"tracks": 3, "ball": 3, "court": 3, "actions": 1}
 
 
 def test_pipeline_stores_group_activity_without_interpreting_it(tmp_path: Path) -> None:

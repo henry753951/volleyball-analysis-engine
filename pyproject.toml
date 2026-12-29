@@ -1,6 +1,6 @@
 [project]
 name = "volleyball-analysis-engine"
-version = "2.7.0"
+version = "2.8.0"
 description = "Outbound AI worker for volleyball-monitoring-ai"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -57,7 +57,7 @@ conflicts = [
 ]
 
 [tool.uv.build-backend]
-module-name = ["volleyball_analysis_engine", "volleyball_sdk"]
+module-name = "volleyball_analysis_engine"
 
 [tool.uv.sources]
 volleyball-monitoring-ai-sdk = { path = "../volleyball-monitoring-ai/sdk" }
@@ -83,7 +83,6 @@ explicit = true
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["src/volleyball_sdk/**"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -92,34 +91,10 @@ ignore = ["COM812", "CPY001", "D203", "D213", "PLR0913", "TC001", "TC002", "TC00
 [tool.ruff.lint.per-file-ignores]
 # The host-provided perception package is imported lazily and has no public inference API.
 "src/volleyball_analysis_engine/rally_scan.py" = ["PLC0415", "SLF001"]
-"src/volleyball_analysis_engine/unified_perception.py" = ["PLC0415", "PLR0915", "PLR0917", "SLF001"]
-"src/volleyball_analysis_engine/unified_provider.py" = ["PLC0415", "SLF001"]
 "scripts/add_fixed_court.py" = ["T201"]
 "tests/**/*.py" = ["D103", "FBT003", "PLR2004", "S101"]
-"src/volleyball_analysis_engine/artifacts.py" = ["C901", "EM101", "EM102", "TRY003"]
 "src/volleyball_analysis_engine/cli.py" = ["EM101", "EM102", "T201", "TRY003"]
 "src/volleyball_analysis_engine/config.py" = ["EM101", "PLR2004", "TRY003"]
-"src/volleyball_analysis_engine/inference.py" = [
-  "ANN401",
-  "C901",
-  "D107",
-  "EM101",
-  "EM102",
-  "PLR0915",
-  "PLR2004",
-  "TRY003",
-  "TRY300",
-]
-"src/volleyball_analysis_engine/multitask_provider.py" = [
-  "ANN401",
-  "C901",
-  "EM101",
-  "EM102",
-  "PLR0912",
-  "PLR0915",
-  "PLR2004",
-  "TRY003",
-]
 "src/volleyball_analysis_engine/reid_feature_job.py" = [
   "ANN401",
   "BLE001",
@@ -159,26 +134,11 @@ ignore = ["COM812", "CPY001", "D203", "D213", "PLR0913", "TC001", "TC002", "TC00
   "S310",
   "T201",
 ]
-"scripts/run_selective_sam3.py" = ["PLC0415"]
-"src/volleyball_analysis_engine/visual_v5.py" = [
-  "ANN401",
-  "C901",
-  "EM101",
-  "EM102",
-  "FBT003",
-  "PLR0912",
-  "PLR0915",
-  "PLR0917",
-  "PLR2004",
-  "S603",
-  "TRY003",
-]
 
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["src", "tests"]
-exclude = ["src/volleyball_sdk"]
 reportMissingTypeStubs = "none"
 
 [tool.pytest.ini_options]

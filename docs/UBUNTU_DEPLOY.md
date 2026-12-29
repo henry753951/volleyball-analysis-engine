@@ -1,9 +1,8 @@
 # Ubuntu deployment
 
 This is the operator-facing path for a real Ubuntu host. The installer is executable through a
-GitHub raw URL and downloads the bootstrap archive; it does not require a host checkout. The SDK
-code is part of the engine source tree and only the private checkpoint is downloaded from a direct
-Hugging Face URL.
+GitHub raw URL and downloads the bootstrap archive; it does not require a host checkout. The private
+models are never downloaded: put them into `.models/perframe` and `.models/mono` first.
 
 ## 1. Host prerequisites
 
@@ -30,9 +29,9 @@ image build.
 
 ## 2. Docker install, model assets and GitHub bootstrap
 
-The command below downloads the engine bootstrap archive, the private multitask checkpoint and the
-public OSNet/SMP assets. During the Docker build, the image clones the public central repository
-internally. No repository checkout is required on the host.
+The command below downloads the engine bootstrap archive and the public OSNet/SMP assets. During the
+Docker build, the image clones the public central repository internally. No repository checkout is
+required on the host.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/henry753951/volleyball-analysis-engine/main/scripts/install-ubuntu.sh \
@@ -40,7 +39,6 @@ curl -fsSL https://raw.githubusercontent.com/henry753951/volleyball-analysis-eng
       --mode docker \
       --server-url 'wss://volleyai.hsulab.net/api/v2/ai/providers/ws' \
       --token 'vmai_replace-with-worker-token' \
-      --multitask-checkpoint-url 'https://huggingface.co/Henry753951/volleyball-analysis-multitask-v2/resolve/main/best.pth?download=true' \
       --osnet-url 'https://huggingface.co/datasets/holma91/SAM-Deep-EIoU/resolve/main/checkpoints/osnet_sports.pth.tar?download=true' \
       --gpu-ids 0,1
 ```
@@ -50,21 +48,14 @@ The recommended `--server-url` value is the complete WebSocket endpoint:
 `https://volleyai.hsulab.net/` URL and normalizes it to the same endpoint. The token is written only
 to the local `.env` with restrictive permissions and is passed to the outbound worker connection.
 
-The command includes the project's Hugging Face resolve URL for `best.pth`. The SDK itself is already
-in `src/volleyball_sdk/`; the
-checkpoint is the only private model URL required by the installer.
-
 The public model links used by the Docker bootstrap are direct URLs:
 
 | Asset | Direct URL | Host destination |
 | --- | --- | --- |
 | SMP source | [GitHub archive](https://codeload.github.com/holma91/selective-mask-propagation/tar.gz/refs/heads/main) | `.models/selective-mask-propagation` |
 | Sports OSNet | [Hugging Face file](https://huggingface.co/datasets/holma91/SAM-Deep-EIoU/resolve/main/checkpoints/osnet_sports.pth.tar?download=true) | `.models/selective-mask-propagation/selective_mask_propagation/osnet/checkpoints/sports_model.pth.tar-60` |
-| Volleyball multitask SDK code | Bundled in this repository under `src/volleyball_sdk` | Docker image `/app/src/volleyball_sdk` |
-| Volleyball multitask `best.pth` | Hugging Face resolve URL supplied with `--multitask-checkpoint-url` | `.models/volleyball_multitask/best.pth` |
 
-Operators do not need to provide an SDK path, manifest URL or SHA. The installer downloads the
-checkpoint automatically and Docker mounts the prepared model directory read-only.
+Docker mounts the prepared model directory read-only.
 
 ## 3. Multi-GPU behavior
 
@@ -84,12 +75,11 @@ container the assigned card is addressed as `cuda:0`. CPU-only Docker uses
 
 ## 4. Docker host layout and operations
 
-The installer downloads the engine archive and checkpoint. The Docker build clones
+The installer downloads the engine archive and the public assets. The Docker build clones
 `https://github.com/henry753951/volleyball-monitoring-ai.git` inside the build stage, then mounts
 the prepared model directory read-only:
 
 ```text
-image src/volleyball_sdk                     -> /app/src/volleyball_sdk
 host .models                                 -> /models
 Docker named volume                          -> /workspaces
 Docker named volume                          -> /home/worker/.cache

@@ -42,13 +42,16 @@ def _serve(questions: Any, answers: Any, options: dict[str, Any], spool: Path | 
                 runner.prepare()
                 answers.put((number, "done", None))
                 continue
+            wanted = cast("AIJobRequest", job)
             recorded = None if job is None else recorder
             rows = (
-                runner.iter_frames(path) if recorded is None else recorded.iter_for_job(path, job)
+                runner.iter_frames(path)
+                if recorded is None
+                else recorded.iter_for_job(path, wanted)
             )
             for some in batched(rows, FULL_BATCH):
                 answers.put((number, "rows", some))
-            answers.put((number, "done", recorded and recorded.hand_over(job)))
+            answers.put((number, "done", recorded and recorded.hand_over(wanted)))
         except Exception as error:
             LOGGER.exception("The per-frame model failed")
             answers.put((number, "failed", f"{type(error).__name__}: {error}"))

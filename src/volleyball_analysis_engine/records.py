@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 
 CourtSide = Literal["left", "right", "unknown"]
 PersonPoseStatus = Literal["AVAILABLE", "NO_USABLE_BBOX", "INFERENCE_FAILED", "LOW_QUALITY"]
 BboxObservationSource = Literal["DETECTOR", "TRACKER_PROPAGATED"]
 COURT_MIDLINE_X = 0.5
+
+
+MIN_BALL_CONFIDENCE = 0.2
+"""Below this the model does not say that it sees a ball."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,9 +53,15 @@ class PlayerObservation:
             return "unknown"
         return "left" if self.court_pos[0] < COURT_MIDLINE_X else "right"
 
-    def with_identity(self, track_id: int) -> PlayerObservation:
-        """Return the observation with an analysis-local canonical identity."""
-        return replace(self, track_id=track_id)
+    def wire_place(self) -> dict[str, Any]:
+        """Write down where the player is, in the picture and on the court."""
+        left, top, right, bottom = self.frame_bbox
+        court = self.court_pos
+        return {
+            "frame_bbox": {"x1": left, "y1": top, "x2": right, "y2": bottom},
+            "frame_foot_pos": {"x": self.frame_foot_pos[0], "y": self.frame_foot_pos[1]},
+            "court_pos": None if court is None else {"x": court[0], "y": court[1]},
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,12 +103,3 @@ class GroupActivityObservation:
     frame_index: int
     label: str
     confidence: float | None
-
-
-@dataclass(frozen=True, slots=True)
-class FrameObservation:
-    """All projected observations at one canonical clip frame."""
-
-    frame_index: int
-    players: tuple[PlayerObservation, ...]
-    homography_available: bool

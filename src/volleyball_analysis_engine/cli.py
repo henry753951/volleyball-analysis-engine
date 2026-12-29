@@ -25,7 +25,7 @@ from volleyball_monitoring_ai import (
 )
 
 from .config import Settings
-from .perframe_provider import PerframeObservationProvider
+from .perception.provider import PerframeObservationProvider
 from .worker import build_pipeline, run_worker
 
 

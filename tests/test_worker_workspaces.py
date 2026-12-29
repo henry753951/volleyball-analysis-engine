@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from volleyball_analysis_engine.give_back import give_back_memory
+from volleyball_analysis_engine.memory import give_back_memory
 from volleyball_analysis_engine.worker import (
     FORGOTTEN_SECONDS,
     remove_forgotten,

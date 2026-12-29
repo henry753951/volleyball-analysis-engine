@@ -58,7 +58,6 @@ VOLLYAI_TOKEN=$TOKEN
 VOLLYAI_INSTANCE_ID=$NAME-gpu$GPU
 VOLLYAI_GPU_ID=$GPU
 VOLLYAI_MODELS_HOST_ROOT=$DIR/models
-VOLLYAI_PROVIDER_BUILD_ID=volleyball-analysis-engine/$(sed -n 's/^version = "\(.*\)"/\1/p' "$DIR/engine/pyproject.toml" | head -1)+perframe-mono-dev
 VOLLYAI_PERFRAME_ROOT=/models/perframe
 VOLLYAI_RALLY_SCAN_ENABLED=true
 VOLLYAI_MONO_ENABLED=true

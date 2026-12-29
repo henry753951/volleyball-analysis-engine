@@ -14,7 +14,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from volleyball_analysis_engine.fixed_court import background_features, canonical_court_to_image
+from volleyball_analysis_engine.court.fixed_court import (
+    background_features,
+    canonical_court_to_image,
+)
 
 BACKGROUND_FRAMES = 15
 MAXIMUM_PLANE_ERROR = 6.0

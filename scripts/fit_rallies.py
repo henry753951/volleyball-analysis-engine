@@ -4,7 +4,7 @@ The input has one JSON object per line and film: `times`, `signs` (from `sample_
 (from `ball_place`) and `rallies` as pairs of seconds, from the serve to the dead ball. Needs
 PyTorch (the `cpu` extra); the engine itself does not.
 
-    python -m scripts.fit_rallies films.jsonl src/volleyball_analysis_engine/rally_weights.json
+    python -m scripts.fit_rallies films.jsonl src/volleyball_analysis_engine/scan/rally_weights.json
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from volleyball_analysis_engine.rally_finder import CLIP
-from volleyball_analysis_engine.rally_signs import NAMES, rally_table
+from volleyball_analysis_engine.scan.rally_finder import CLIP
+from volleyball_analysis_engine.scan.rally_signs import NAMES, rally_table
 
 Array = NDArray[np.float64]
 SERVE_S, END_S = 0.45, 0.6

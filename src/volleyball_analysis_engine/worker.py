@@ -28,36 +28,36 @@ from volleyball_monitoring_ai import (
 )
 from volleyball_monitoring_ai.provider_work import ProviderWorkKind
 
+from .ball.mono import MonoBall
 from .config import Settings
-from .court_finder import RECIPE as COURT_FIND_RECIPE
-from .court_finder import CourtFinder, build_court_artifact
-from .fixed_court import FixedCourtLibrary, marked_court
-from .give_back import give_back_memory
-from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
-from .jersey_numbers import JerseyNumberFinder
-from .mono_ball import MonoBall
-from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
-from .perframe_provider import PerframeObservationProvider
-from .perframe_runner import PerframeRunner
-from .pipeline import AnalysisPipeline, PipelineConfig
-from .rally_scan import (
-    RECIPE as RALLY_SCAN_RECIPE,
-)
-from .rally_scan import (
-    RallyScanner,
-    SourceSegment,
-    build_rally_scan_artifact,
-)
-from .reid_association_job import (
+from .court.fixed_court import FixedCourtLibrary, marked_court
+from .identity.association import (
     ReidAssociationInputs,
     build_reid_association_artifacts,
 )
-from .reid_feature_job import (
+from .identity.features import (
     ReidFeatureInputs,
     SportsOsnetCropEncoder,
     build_reid_feature_artifacts,
 )
-from .separate_runner import SeparateRunner
+from .identity.nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
+from .identity.previews import IdentityPreviewInputs, build_identity_preview_artifacts
+from .memory import give_back_memory
+from .perception.process import SeparateRunner
+from .perception.provider import PerframeObservationProvider
+from .perception.runner import PerframeRunner
+from .pipeline import AnalysisPipeline
+from .players.jersey_numbers import JerseyNumberFinder
+from .scan.court_finder import RECIPE as COURT_FIND_RECIPE
+from .scan.court_finder import CourtFinder, build_court_artifact
+from .scan.scanner import (
+    RECIPE as RALLY_SCAN_RECIPE,
+)
+from .scan.scanner import (
+    RallyScanner,
+    SourceSegment,
+    build_rally_scan_artifact,
+)
 
 
 def match_bank_descriptor_artifacts(
@@ -96,6 +96,8 @@ def match_bank_descriptor_artifacts(
 
 LOGGER = logging.getLogger(__name__)
 FORGOTTEN_SECONDS = 86_400
+SCAN_BATCH = 7
+"""Small, to leave the memory of the card to the analysis that runs beside the scan."""
 
 
 def tidied(handler: ProviderWorkHandler) -> ProviderWorkHandler:
@@ -617,7 +619,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
         PerframeRunner(
             settings.perframe_root,
             device=settings.device,
-            batch_size=settings.perframe_batch_size,
+            batch_size=SCAN_BATCH,
         )
         if settings.rally_scan_enabled and settings.role != "analysis"
         else None
@@ -768,4 +770,4 @@ def build_pipeline(settings: Settings) -> AnalysisPipeline:
         if settings.number_reader_weights.is_file()
         else None
     )
-    return AnalysisPipeline(provider, PipelineConfig(), mono, numbers)
+    return AnalysisPipeline(provider, mono, numbers)

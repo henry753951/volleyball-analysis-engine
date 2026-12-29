@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel
 from volleyball_monitoring_ai import (
@@ -70,6 +71,16 @@ def _artifact_reference(
         byte_length=str(len(data)),
         content_type=content_type,
     )
+
+
+def read_pose_recipe(metadata: Mapping[str, Any]) -> dict[str, str]:
+    """Return how the model made the poses, without which nobody can use them again."""
+    told = metadata.get("person_pose_recipe")
+    recipe = cast("dict[Any, Any]", told) if isinstance(told, dict) else {}
+    if not recipe or not all(isinstance(part, str) for item in recipe.items() for part in item):
+        message = "Provider Work analysis requires an immutable person pose recipe"
+        raise ValueError(message)
+    return recipe
 
 
 def _record(observation: PersonPoseObservation) -> PersonPoseRecord:

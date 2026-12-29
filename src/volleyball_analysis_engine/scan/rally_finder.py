@@ -24,8 +24,9 @@ WEIGHTS = "rally_weights.json"
 CLIP = 5.0
 READY = 1.0
 """How readily play is believed: a rally too many is seen later, a missed one never."""
-COST = 1.0
-"""What a rally has to be worth at least. With 2.0 a two-second serve into the net was lost."""
+COST = -1.0
+"""What a rally has to be worth at least. A broadcast shows an ace for three seconds between two
+close-ups; with 1.0 half of those were lost, for one false rally in a hundred less."""
 SHORTEST_S, LONGEST_S, PAUSE_S = 1.4, 75.0, 6.0
 UNSURE = 1e-3
 

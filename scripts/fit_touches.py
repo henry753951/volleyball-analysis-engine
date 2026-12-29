@@ -14,7 +14,7 @@ in a hall it has never seen: F1 0.82 instead of 0.77 on badly spoiled rallies of
 Prints the result on rallies that were not used for the fit, thresholds included, and then writes
 the weights for all of them. Needs PyTorch (the `cpu` extra); the engine itself does not.
 
-    python -m scripts.fit_touches rallies.jsonl src/volleyball_analysis_engine/touch_weights.json
+    python -m scripts.fit_touches rallies.jsonl <engine>/touches/touch_weights.json
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from volleyball_analysis_engine.touch_finder import (
+from volleyball_analysis_engine.touches.finder import (
     CLIP,
     FLOOR,
     KINDS,

@@ -7,19 +7,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .records import ActionObservation, BallObservation, CourtFrame, FrameObservation
+from .perception.result import InferenceResult
 
 
-def write_inference_artifacts(
-    *,
-    output_dir: Path,
-    clip_path: Path,
-    frames: list[FrameObservation],
-    balls: dict[int, BallObservation],
-    courts: dict[int, CourtFrame],
-    actions: dict[tuple[int, int], ActionObservation],
-    fps: float,
-) -> None:
+def write_inference_artifacts(*, output_dir: Path, clip_path: Path, seen: InferenceResult) -> None:
     """Write the raw observations and a manifest that names them."""
     output_dir.mkdir(parents=True, exist_ok=True)
     tracks_path = output_dir / "tracks.jsonl"
@@ -30,7 +21,7 @@ def write_inference_artifacts(
         tracks_path,
         (
             {
-                "frame_index": frame.frame_index,
+                "frame_index": frame,
                 "players": [
                     {
                         "track_id": player.track_id,
@@ -40,10 +31,10 @@ def write_inference_artifacts(
                         "court_pos": player.court_pos,
                         "confidence": player.confidence,
                     }
-                    for player in frame.players
+                    for player in people
                 ],
             }
-            for frame in frames
+            for frame, people in seen.players.items()
         ),
     )
     _write_jsonl(
@@ -54,7 +45,7 @@ def write_inference_artifacts(
                 "frame_pos": ball.frame_pos,
                 "confidence": ball.confidence,
             }
-            for ball in balls.values()
+            for ball in seen.balls.values()
         ),
     )
     _write_jsonl(
@@ -73,7 +64,7 @@ def write_inference_artifacts(
                     for point in court.keypoints
                 ],
             }
-            for court in courts.values()
+            for court in seen.courts.values()
         ),
     )
     _write_jsonl(
@@ -85,7 +76,7 @@ def write_inference_artifacts(
                 "label": action.label,
                 "confidence": action.confidence,
             }
-            for action in actions.values()
+            for action in seen.actions.values()
         ),
     )
     manifest_path = output_dir / "inference-manifest.json"
@@ -95,8 +86,8 @@ def write_inference_artifacts(
                 "schema_version": "1.0.0",
                 "source": "real_clip_inference",
                 "clip": str(clip_path.resolve()),
-                "frame_count": len(frames),
-                "fps": fps,
+                "frame_count": len(seen.players),
+                "fps": seen.fps,
                 "files": {
                     "tracks": tracks_path.name,
                     "ball": ball_path.name,

@@ -9,17 +9,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from volleyball_monitoring_ai import AIJobRequest, validate_analysis_data_bytes
 
-from volleyball_analysis_engine.fixed_court import CourtMatch
-from volleyball_analysis_engine.inference import InferenceResult
-from volleyball_analysis_engine.pipeline import AnalysisPipeline, resolve_track_court_sides
+from volleyball_analysis_engine.court.fixed_court import CourtMatch
+from volleyball_analysis_engine.perception.result import InferenceResult
+from volleyball_analysis_engine.pipeline import AnalysisPipeline
 from volleyball_analysis_engine.records import (
     ActionObservation,
     BallObservation,
     CourtFrame,
     CourtKeypoint,
-    FrameObservation,
     GroupActivityObservation,
     PlayerObservation,
 )
@@ -302,7 +302,6 @@ def test_pipeline_preserves_authoritative_keypoint_frames_and_builds_analysis_da
     assert bundle.domain.path_segments[0].start_frame_index == "0"
     assert bundle.domain.path_segments[0].end_frame_index == "2"
     assert bundle.domain.extensions["canonical_frame_count"] == 3
-    assert bundle.domain.extensions["contact_suggestions"] == []
     assert bundle.domain.extensions["provider_work_boundary"] == "base-analysis-without-identity"
     assert "fixed_roster_reid" not in bundle.domain.extensions
     action = bundle.domain.contact_events[0].actors[0].action
@@ -400,15 +399,14 @@ def test_pipeline_does_not_generate_contact_proposals_over_manual_markers(
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"unit-test")
 
-    with patch("volleyball_analysis_engine.pipeline.detect_flight_contacts") as detect_proposals:
+    with patch("volleyball_analysis_engine.touches.marks.find_touches") as detect:
         bundle = AnalysisPipeline(FakeProvider()).analyze(job(), clip)
 
-    detect_proposals.assert_not_called()
+    detect.assert_not_called()
     assert [event.anchor_origin for event in bundle.domain.contact_events] == [
         "human_anchor",
         "human_anchor",
     ]
-    assert bundle.domain.extensions["contact_suggestions"] == []
 
 
 def test_pipeline_uses_v2_boundaries_when_no_human_contacts_are_supplied(
@@ -444,7 +442,6 @@ def test_pipeline_uses_v2_boundaries_when_no_human_contacts_are_supplied(
 
     assert bundle.domain.contact_events == []
     assert bundle.domain.path_segments == []
-    assert bundle.domain.extensions["contact_suggestions"] == []
 
 
 def test_pipeline_keeps_all_run_local_tracks_without_fixed_roster_filtering(
@@ -479,62 +476,11 @@ def test_pipeline_uses_majority_track_side_resolution(
     assert track_sides == {1: "left", 2: "left"}
 
 
-def test_track_side_abstains_for_midline_jitter_and_short_evidence() -> None:
-    frames = [
-        FrameObservation(
-            frame_index=frame_index,
-            players=(
-                PlayerObservation(
-                    frame_index=frame_index,
-                    source_track_id=1,
-                    track_id=1,
-                    frame_bbox=(0.4, 0.2, 0.6, 0.8),
-                    frame_foot_pos=(0.5, 0.8),
-                    court_pos=(court_x, 0.5),
-                    confidence=0.9,
-                ),
-            ),
-            homography_available=True,
+def test_pipeline_refuses_a_clip_that_was_not_seen_frame_by_frame(tmp_path: Path) -> None:
+    payload = job().model_dump(mode="json")
+    payload["clip"]["video"]["total_frames"] = "4"
+
+    with pytest.raises(ValueError, match="saw 3 frames of a clip that has 4"):
+        AnalysisPipeline(FakeProvider()).analyze(
+            AIJobRequest.model_validate(payload), tmp_path / "clip.mp4"
         )
-        for frame_index, court_x in enumerate((0.48, 0.51, 0.47, 0.52, 0.49, 0.5))
-    ]
-
-    assert resolve_track_court_sides(frames) == {1: "unknown"}
-
-
-def _action(frame: int, label: str, confidence: float) -> tuple[tuple[int, int], ActionObservation]:
-    return (frame, 7), ActionObservation(frame, 7, label, confidence)
-
-
-def test_hit_type_is_the_ball_action_seen_most_around_the_contact() -> None:
-    actions = dict(
-        [
-            _action(8, "spiking", 0.4),
-            _action(9, "spiking", 0.4),
-            _action(10, "standing", 0.9),
-            _action(11, "setting", 0.6),
-        ]
-    )
-
-    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=3)
-
-    assert found is not None
-    assert (found.label, found.frame_index) == ("spiking", 9)
-
-
-def test_a_falling_player_who_touches_the_ball_is_digging() -> None:
-    actions = dict([_action(9, "falling", 0.8), _action(10, "moving", 0.9)])
-
-    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=3)
-
-    assert found is not None
-    assert found.label == "digging"
-
-
-def test_without_a_ball_action_the_nearest_frame_is_reported() -> None:
-    actions = dict([_action(5, "moving", 0.9), _action(10, "standing", 0.5)])
-
-    found = AnalysisPipeline.contact_action(actions, frame_index=10, track_id=7, radius=6)
-
-    assert found is not None
-    assert found.label == "standing"

@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from volleyball_analysis_engine.attack_reader import with_neighbours
+from volleyball_analysis_engine.touches.attacks import with_neighbours
 
 Array = NDArray[np.float64]
 FOLDS, INNER = 8, 6

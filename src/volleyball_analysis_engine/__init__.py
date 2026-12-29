@@ -1,5 +1,1 @@
-"""VollyAI analysis worker and reference pipeline."""
-
-from .pipeline import AnalysisPipeline, PipelineConfig
-
-__all__ = ["AnalysisPipeline", "PipelineConfig"]
+"""AI worker for volleyball-monitoring-ai: from the clip of a rally to who did what, and where."""

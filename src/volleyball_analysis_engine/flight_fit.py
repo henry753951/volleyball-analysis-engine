@@ -196,7 +196,8 @@ class _Rally:
         self.deep = np.zeros(size, dtype=bool)
         self.axes = np.zeros((size, 3, 3))
         """Across the sight line, twice, and along it."""
-        self.focal, self.depth = np.ones(size), np.zeros(size)
+        self.focal: Array = np.ones(size)
+        self.depth: Array = np.zeros(size)
         for frame, sight in sights.items():
             at = frame - first
             self.known[at] = True

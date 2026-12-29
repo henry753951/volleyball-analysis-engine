@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     server_ws_url: str = "ws://localhost:4000/api/v2/ai/providers/ws"
     token: str = ""
     workspace: Path = Path("workspaces")
-    provider_build_id: str = "volleyball-analysis-engine/2.8.0"
+    provider_build_id: str = "volleyball-analysis-engine/2.9.0"
     instance_id: str | None = None
     max_concurrency: int = Field(default=1, ge=1, le=64)
     # "all" starts one process for the rally analysis and one for everything beside it, because
@@ -41,8 +41,6 @@ class Settings(BaseSettings):
     reid_association_enabled: bool = False
     identity_preview_enabled: bool = False
     rally_scan_enabled: bool = False
-    # Host-provided perception code and weights; never packaged with this repository.
-    rally_scan_root: Path = Path(".models/rally_scan")
     # Host-provided 3D ball model; never packaged with this repository. Every rally needs it, so
     # the worker does not start without it. Switch it off only on a computer without the model.
     mono_enabled: bool = True

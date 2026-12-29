@@ -5,9 +5,11 @@ hand the value in; add an arrow here only when the direction itself has changed.
 """
 
 import ast
+import tomllib
 from pathlib import Path
 
 import volleyball_analysis_engine
+from volleyball_analysis_engine.config import Settings
 
 ROOT = Path(volleyball_analysis_engine.__file__).parent
 PACKAGE = ROOT.name
@@ -52,3 +54,12 @@ def test_no_file_grows_beyond_reading() -> None:
         if (count := len(path.read_text(encoding="utf-8").splitlines())) > MOST_LINES
     }
     assert not long, f"split by what the parts do: {long}"
+
+
+def test_a_release_has_one_version() -> None:
+    """The server shows the version that the settings carry, and the release takes the other."""
+    project = tomllib.loads((ROOT.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+    shown = Settings.model_fields["provider_build_id"].default
+    assert shown == f"{project['name']}/{project['version']}"

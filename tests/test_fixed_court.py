@@ -10,14 +10,15 @@ import pytest
 from numpy.typing import NDArray
 
 from volleyball_analysis_engine.fixed_court import (
+    COURT60_WORLD_XY,
     CourtMatch,
     CourtView,
     FixedCourtLibrary,
     background_features,
     canonical_court_to_image,
+    fixed_court_frame,
     project,
 )
-from volleyball_analysis_engine.multitask_provider import fixed_court_frame
 
 COURT = np.asarray([[0.03, 0.02, 0.2], [0.0, 0.06, 0.3], [0.0, 0.03, 1.0]])
 
@@ -108,3 +109,26 @@ def test_points_outside_the_picture_are_reported_without_a_position() -> None:
     assert None in positions
     assert all(0 <= x <= 1920 and 0 <= y <= 1080 for x, y in filter(None, positions))
     assert all((item.confidence == 0) == (item.frame_pos_px is None) for item in court.keypoints)
+
+
+def test_court60_world_points_preserve_base_anchors_and_dense_edge_order() -> None:
+    assert len(COURT60_WORLD_XY) == 60
+    assert COURT60_WORLD_XY[:10] == (
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (9.0, 0.0),
+        (12.0, 0.0),
+        (18.0, 0.0),
+        (18.0, 9.0),
+        (12.0, 9.0),
+        (9.0, 9.0),
+        (6.0, 9.0),
+        (0.0, 9.0),
+    )
+    assert COURT60_WORLD_XY[10:15] == (
+        (1.0, 0.0),
+        (2.0, 0.0),
+        (3.0, 0.0),
+        (4.0, 0.0),
+        (5.0, 0.0),
+    )

@@ -7,7 +7,6 @@ param(
     [switch]$CreateLocalToken,
     [string]$InstancePrefix = "analysis-worker",
     [string]$AssetsRoot,
-    [string]$MultitaskCheckpointUrl = $env:VOLLYAI_MULTITASK_CHECKPOINT_URL,
     [string]$OsnetUrl = $env:VOLLYAI_OSNET_URL,
     [string]$DinoUrl = $env:VOLLYAI_DINO_URL,
     [ValidateSet("auto", "cu130", "cpu")][string]$TorchBackend = "auto",
@@ -134,7 +133,6 @@ if (-not $SkipModelDownload) {
         AssetsRoot = $assetsPath
         TorchBackend = $TorchBackend
     }
-    if ($MultitaskCheckpointUrl) { $setupParameters.MultitaskCheckpointUrl = $MultitaskCheckpointUrl }
     if ($OsnetUrl) { $setupParameters.OsnetUrl = $OsnetUrl }
     if ($DinoUrl) { $setupParameters.DinoUrl = $DinoUrl }
     if ($WithReid) { $setupParameters.WithReid = $true }
@@ -177,7 +175,6 @@ $envValues = @{
     VOLLYAI_DEVICE = if ($TorchBackend -eq "cpu") { "cpu" } else { "cuda:0" }
     VOLLYAI_TORCH_BACKEND = $TorchBackend
     VOLLYAI_WORKER_IMAGE = "volleyball-analysis-engine:local"
-    VOLLYAI_MULTITASK_CHECKPOINT_URL = $MultitaskCheckpointUrl
     VOLLYAI_MODELS_HOST_ROOT = $assetsPath.Replace("\", "/")
 }
 Set-DotEnvValues $envValues

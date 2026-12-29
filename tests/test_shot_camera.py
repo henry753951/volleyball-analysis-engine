@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from volleyball_analysis_engine.multitask_provider import COURT60_WORLD_XY
+from volleyball_analysis_engine.fixed_court import COURT60_WORLD_XY
 from volleyball_analysis_engine.records import CourtFrame, CourtKeypoint
 from volleyball_analysis_engine.shot_camera import solve_shot_camera
 

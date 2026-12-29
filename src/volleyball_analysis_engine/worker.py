@@ -38,7 +38,6 @@ from .fixed_court import FixedCourtLibrary, marked_court
 from .identity_preview_job import IdentityPreviewInputs, build_identity_preview_artifacts
 from .jersey_numbers import JerseyNumberFinder
 from .mono_ball import MonoBall
-from .multitask_provider import VolleyballMultitaskObservationProvider
 from .nested_reid import NestedPartDescriptorExtractor, NestedReidPaths
 from .perframe_provider import PerframeObservationProvider, motion_recorder
 from .perframe_runner import PerframeRunner
@@ -60,8 +59,6 @@ from .reid_feature_job import (
     SportsOsnetCropEncoder,
     build_reid_feature_artifacts,
 )
-from .unified_perception import UnifiedPerception
-from .unified_provider import UnifiedObservationProvider
 
 
 def match_bank_descriptor_artifacts(
@@ -778,67 +775,14 @@ def _perframe_runner(settings: Settings, *, fast: bool = True) -> PerframeRunner
 
 def build_pipeline(settings: Settings) -> AnalysisPipeline:
     """Build the single model pipeline shared by online and offline entrypoints."""
-    court_library = FixedCourtLibrary.load(settings.fixed_court_root)
-    if settings.analysis_model in {"perframe", "unified"}:
-        detector: PerframeObservationProvider | UnifiedObservationProvider
-        if settings.analysis_model == "perframe":
-            runner = _perframe_runner(settings)
-            detector = PerframeObservationProvider(
-                runner, motion_recorder(runner, settings.motion_spool)
-            )
-        else:
-            detector = UnifiedObservationProvider(
-                UnifiedPerception(
-                    settings.rally_scan_root,
-                    device=settings.device,
-                    batch_size=settings.unified_batch_size,
-                ),
-                smp_root=settings.smp_root,
-                osnet_checkpoint=settings.osnet_checkpoint,
-                device=settings.device,
-                detector_threshold=settings.detector_threshold,
-                warmup=settings.multitask_warmup,
-                local_tracker=settings.local_tracker,
-                local_sam3_enabled=settings.local_sam3_enabled,
-                local_sam3_python=settings.local_sam3_python,
-                local_sam3_bridge=settings.local_sam3_bridge,
-                local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
-                pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
-                pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
-                court_library=court_library,
-            )
-        mono = (
-            MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
-        )
-        if mono is not None:
-            mono.validate_assets()
-        numbers = (
-            JerseyNumberFinder(settings.number_reader_weights, device=settings.device)
-            if settings.number_reader_weights.is_file()
-            else None
-        )
-        return AnalysisPipeline(detector, PipelineConfig(), mono, numbers)
-    provider = VolleyballMultitaskObservationProvider(
-        sdk_root=settings.multitask_sdk_root,
-        checkpoint=settings.multitask_checkpoint,
-        config=settings.multitask_config,
-        smp_root=settings.smp_root,
-        osnet_checkpoint=settings.osnet_checkpoint,
-        device=settings.device,
-        detector_threshold=settings.detector_threshold,
-        batch_size=settings.multitask_batch_size,
-        reid_every=settings.reid_every,
-        fp16=settings.multitask_fp16,
-        warmup=settings.multitask_warmup,
-        local_tracker=(
-            "deep_eiou" if settings.local_tracker == "model" else settings.local_tracker
-        ),
-        local_sam3_enabled=settings.local_sam3_enabled,
-        local_sam3_python=settings.local_sam3_python,
-        local_sam3_bridge=settings.local_sam3_bridge,
-        local_sam3_timeout_seconds=settings.local_sam3_timeout_seconds,
-        pose_keypoint_confidence=settings.multitask_pose_keypoint_confidence,
-        pose_minimum_keypoints=settings.multitask_pose_minimum_keypoints,
-        court_library=court_library,
+    runner = _perframe_runner(settings)
+    provider = PerframeObservationProvider(runner, motion_recorder(runner, settings.motion_spool))
+    mono = MonoBall(settings.mono_root, device=settings.device) if settings.mono_enabled else None
+    if mono is not None:
+        mono.validate_assets()
+    numbers = (
+        JerseyNumberFinder(settings.number_reader_weights, device=settings.device)
+        if settings.number_reader_weights.is_file()
+        else None
     )
-    return AnalysisPipeline(provider, PipelineConfig())
+    return AnalysisPipeline(provider, PipelineConfig(), mono, numbers)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -38,7 +37,6 @@ from .contact_detection import MIN_BALL_CONFIDENCE
 from .evidence_artifacts import AnalysisEvidenceArtifacts, build_analysis_evidence_artifacts
 from .fixed_court import CourtMatch
 from .geometry import estimate_homography, project_normalized_frame_point
-from .ground_position import grounded_players, settle_court_positions
 from .hit_type import (
     RECEPTION_SECONDS,
     BallMotion,
@@ -224,10 +222,9 @@ class AnalysisPipeline:
         self.mono = mono
         self.numbers = numbers
         self.config = config or PipelineConfig()
-        # Both models keep state while they work, so each takes one rally at a time.
-        self._watching = Lock()
+        # The ball model keeps state while it works, so it takes one rally at a time.
         self._lifting = Lock()
-        self.model_name = str(getattr(provider, "source_name", "volleyball-multitask-v2"))
+        self.model_name = provider.source_name
         self.analysis_version = f"{self.model_name}-contact-0.9.0"
 
     def prepare(self, report: ProgressReporter | None = None) -> None:
@@ -289,16 +286,10 @@ class AnalysisPipeline:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
         queued = perf_counter()
-        shares = getattr(self.provider, "shares_the_card", False)
-        with nullcontext() if shares else self._watching:
-            start = perf_counter()
-            inferred = (
-                self.provider.infer(clip_path, job, reporter)
-                if court is None
-                else self.provider.infer(clip_path, job, reporter, court=court)
-            )
+        # The provider itself lets the next clip in, as soon as the card has seen this one.
+        inferred = self.provider.infer(clip_path, job, reporter, court=court)
         model_end = perf_counter()
-        start += float(inferred.metadata.get("timing", {}).get("queue_seconds", 0.0))
+        start = queued + float(inferred.metadata.get("timing", {}).get("queue_seconds", 0.0))
         source_last_frame = inferred.frame_count - 1
         inferred = self._with_match_ball(
             inferred,
@@ -317,29 +308,15 @@ class AnalysisPipeline:
             raise ValueError(msg)
 
         reporter(0.72, "court_projection")
-        has_ground = inferred.metadata.get("ground_source") in {"perframe", "marked"}
-        source_players, airborne = (
-            (inferred.players, set[tuple[int, int]]())
-            if has_ground
-            else grounded_players(inferred.players, fps=inferred.fps)
-        )
         frames, homographies = self._project_frames(
-            source_players,
+            inferred.players,
             inferred.courts,
-            preserve_ground=has_ground and court is None,
+            preserve_ground=court is None,
             source_last_frame=source_last_frame,
             destination_frames=destination_frames,
             frame_width=inferred.frame_width,
             frame_height=inferred.frame_height,
         )
-        if not has_ground:
-            frames = settle_court_positions(
-                frames,
-                {
-                    (self._map_frame(frame, source_last_frame, destination_frames), track_id)
-                    for frame, track_id in airborne
-                },
-            )
         balls = self._map_balls(inferred.balls, source_last_frame, destination_frames)
         actions = self._map_actions(inferred.actions, source_last_frame, destination_frames)
         poses = self._map_poses(inferred.poses, source_last_frame, destination_frames)
@@ -503,19 +480,15 @@ class AnalysisPipeline:
         )
         validate_passthrough(job, domain)
         if artifact_dir is not None:
-            reporter(0.91, "writing_visual_v5_artifacts")
+            reporter(0.91, "writing_debug_artifacts")
             write_inference_artifacts(
                 output_dir=artifact_dir,
                 clip_path=clip_path,
-                job=job,
-                domain=domain,
                 frames=frames,
                 balls=balls,
                 courts=inferred.courts,
                 actions=actions,
                 fps=inferred.fps,
-                frame_width=inferred.frame_width,
-                frame_height=inferred.frame_height,
             )
         analysis_data = build_analysis_data(
             job,

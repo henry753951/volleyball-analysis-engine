@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,11 @@ import pytest
 from volleyball_monitoring_ai import AIJobRequest
 
 from tests.test_pipeline import job
+from volleyball_analysis_engine import cli
 from volleyball_analysis_engine.config import Settings
 from volleyball_analysis_engine.fixed_court import CourtMatch
 from volleyball_analysis_engine.geometry import estimate_homography, project_normalized_frame_point
-from volleyball_analysis_engine.inference import InferenceResult
+from volleyball_analysis_engine.inference import InferenceResult, normalize_frame_bbox
 from volleyball_analysis_engine.perframe_provider import (
     DETAIL_SCORE,
     PerframeObservationProvider,
@@ -235,6 +237,64 @@ def test_default_pipeline_never_falls_back_to_legacy_weights(tmp_path: Path) -> 
     assert isinstance(pipeline.provider, PerframeObservationProvider)
     with pytest.raises(FileNotFoundError, match="per-frame asset"):
         pipeline.prepare()
+
+
+def test_doctor_loads_the_perframe_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = Runner(tmp_path)
+    pipeline = AnalysisPipeline(PerframeObservationProvider(runner))
+    monkeypatch.setattr(cli, "build_pipeline", lambda _settings: pipeline)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr("shutil.which", lambda name: name)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setenv("VOLLYAI_DEVICE", "cpu")
+    cli.main(["doctor", "--load-models"])
+    assert json.loads(capsys.readouterr().out)["streaming_backend"] == "perframe-causal"
+    assert runner.prepared == 1
+
+
+def test_settings_of_removed_models_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VOLLYAI_ANALYSIS_MODEL", "perframe")
+    monkeypatch.setenv("VOLLYAI_MULTITASK_CHECKPOINT", "/models/volleyball_multitask/best.pth")
+    monkeypatch.setenv("VOLLYAI_LOCAL_TRACKER", "deep_eiou")
+    assert not any("multitask" in name for name in Settings().model_dump())
+
+
+def test_missing_ball_model_stops_the_worker_before_it_registers(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="missing Mono asset"):
+        build_pipeline(Settings(mono_root=tmp_path))
+
+
+class _Lift:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.released = 0
+
+    def lift(self, *_: object) -> str:
+        if self.failures:
+            self.failures -= 1
+            message = "out of memory"
+            raise RuntimeError(message)
+        return "flight"
+
+    def release_memory(self) -> None:
+        self.released += 1
+
+
+@pytest.mark.parametrize(("failures", "flight"), [(0, "flight"), (1, "flight"), (2, None)])
+def test_the_ball_is_lifted_again_after_a_failure(failures: int, flight: str | None) -> None:
+    pipeline = build_pipeline(Settings(mono_enabled=False))
+    pipeline.mono = _Lift(failures)  # type: ignore[assignment]
+
+    assert pipeline._lift_ball(Path("clip.mp4"), None, []) == flight  # type: ignore[arg-type]  # noqa: SLF001
+    assert pipeline.mono.released == failures  # type: ignore[union-attr]
+
+
+def test_detector_bbox_overshoot_is_clamped_to_video_coordinates() -> None:
+    assert normalize_frame_bbox(
+        (-4.75, 20.0, 1924.5, 1083.0),
+        width=1920,
+        height=1080,
+    ) == (0.0, 20.0 / 1080.0, 1.0, 1.0)
 
 
 def test_single_pass_recorder_only_finishes_valid_jobs(tmp_path: Path) -> None:

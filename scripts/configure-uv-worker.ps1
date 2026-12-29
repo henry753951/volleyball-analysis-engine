@@ -59,13 +59,8 @@ if ((Test-Path -LiteralPath $configPath) -and -not $Force) {
     throw "$configPath already exists. Pass -Force to replace it."
 }
 
-$sdkRoot = (Resolve-Path -LiteralPath (Join-Path $projectRoot "src")).Path
 $smpRoot = (Resolve-Path -LiteralPath (Join-Path $assetsPath "selective-mask-propagation")).Path
-$checkpoint = (Resolve-Path -LiteralPath (Join-Path $assetsPath "volleyball_multitask\best.pth")).Path
 $required = @(
-    (Join-Path $sdkRoot "volleyball_sdk\__init__.py"),
-    $checkpoint,
-    (Join-Path $smpRoot "selective_mask_propagation\deep_eiou\tracker.py"),
     (Join-Path $smpRoot "selective_mask_propagation\osnet\checkpoints\sports_model.pth.tar-60")
 )
 foreach ($path in $required) {
@@ -85,12 +80,8 @@ $values = [ordered]@{
     VOLLYAI_INSTANCE_ID = $InstanceId
     VOLLYAI_DEVICE = $Device
     VOLLYAI_WORKSPACE = (Join-Path $projectRoot ".artifacts\workspaces")
-    VOLLYAI_MULTITASK_SDK_ROOT = $sdkRoot
-    VOLLYAI_MULTITASK_CHECKPOINT = $checkpoint
     VOLLYAI_SMP_ROOT = $smpRoot
     VOLLYAI_OSNET_CHECKPOINT = (Join-Path $smpRoot "selective_mask_propagation\osnet\checkpoints\sports_model.pth.tar-60")
-    VOLLYAI_LOCAL_TRACKER = "deep_eiou"
-    VOLLYAI_LOCAL_SAM3_ENABLED = "false"
     VOLLYAI_REID_FEATURE_ENABLED = $WithReid.ToString().ToLowerInvariant()
     VOLLYAI_REID_ASSOCIATION_ENABLED = "true"
     VOLLYAI_IDENTITY_PREVIEW_ENABLED = "true"

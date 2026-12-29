@@ -4,10 +4,8 @@ param(
     [string]$CentralWsUrl = "wss://volleyai.hsulab.net/api/v2/ai/providers/ws",
     [string]$InstanceKey = "analysis-worker-rtx5070-provider-v2",
     [string]$TokenName = "local-rtx5070-provider-v2",
-    [int]$ReIdEvery = 1,
     [ValidateRange(1, 64)]
-    [int]$Concurrency = 1,
-    [switch]$DisableLocalSam3
+    [int]$Concurrency = 1
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,14 +32,9 @@ $env:VOLLYAI_SERVER_WS_URL = $CentralWsUrl
 $env:VOLLYAI_TOKEN = $created.token
 $env:VOLLYAI_INSTANCE_ID = $InstanceKey
 $env:VOLLYAI_MAX_CONCURRENCY = [string]$Concurrency
-$env:VOLLYAI_REID_EVERY = [string]$ReIdEvery
 $env:VOLLYAI_REID_FEATURE_ENABLED = "true"
 $env:VOLLYAI_REID_ASSOCIATION_ENABLED = "true"
 $env:VOLLYAI_IDENTITY_PREVIEW_ENABLED = "true"
-$env:VOLLYAI_LOCAL_TRACKER = "deep_eiou"
-$env:VOLLYAI_LOCAL_SAM3_ENABLED = if ($DisableLocalSam3) { "false" } else { "true" }
-$env:VOLLYAI_LOCAL_SAM3_PYTHON = Join-Path $projectRoot "..\volley-ai\upstream\selective-mask-propagation\.venv\Scripts\python.exe"
-$env:VOLLYAI_LOCAL_SAM3_BRIDGE = Join-Path $projectRoot "scripts\run_selective_sam3.py"
 $env:VOLLYAI_WORKSPACE = Join-Path $projectRoot ".artifacts\workspaces"
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -49,9 +42,6 @@ $stdout = Join-Path $projectRoot ".artifacts\online-worker-$stamp.stdout.log"
 $stderr = Join-Path $projectRoot ".artifacts\online-worker-$stamp.stderr.log"
 $process = Start-Process `
     -FilePath $workerExecutable `
-    -ArgumentList @(
-        $(if ($DisableLocalSam3) { "--disable-local-sam3" } else { "--enable-local-sam3" })
-    ) `
     -WorkingDirectory $projectRoot `
     -WindowStyle Hidden `
     -RedirectStandardOutput $stdout `

@@ -23,10 +23,9 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import AIJobRequest
 
 from .court_roster import settle_shot
-from .fixed_court import CourtMatch, project
+from .fixed_court import COURT60_WORLD_XY, CourtMatch, fixed_court_frame, project
 from .geometry import COURT_HEIGHT_M, COURT_WIDTH_M
 from .inference import InferenceResult, ProgressReporter, normalize_frame_bbox
-from .multitask_provider import COCO17_KEYPOINT_COUNT, COURT60_WORLD_XY, fixed_court_frame
 from .records import (
     ActionObservation,
     BallObservation,
@@ -45,6 +44,7 @@ type Matrix = NDArray[np.float64]
 SOURCE = "perframe-v2"
 MAX_TRACK = 65_534
 MISSING = (-1.0, -1.0, -1.0)
+COCO17_KEYPOINT_COUNT = 17
 MIN_JOINTS = 4
 JOINT_THRESHOLD = 0.3
 DETAIL_SCORE = 0.8
@@ -345,8 +345,6 @@ class PerframeObservationProvider:
 
     source_name = SOURCE
     effective_backend = "perframe-causal"
-    shares_the_card = True
-    """It lets the next clip in by itself, as soon as the card has seen this one."""
 
     def __init__(self, runner: _Runner, recorder: MotionRecorder | None = None) -> None:
         """Store the host adapter without loading it."""

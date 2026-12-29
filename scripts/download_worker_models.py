@@ -1,9 +1,8 @@
-"""Download public worker model assets and validate the bundled multitask SDK."""
+"""Download the public model assets of a worker."""
 
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import tarfile
 import tempfile
@@ -102,28 +101,10 @@ def download_repository(archive_url: str, destination: Path, label: str) -> None
         shutil.rmtree(temporary_root, ignore_errors=True)
 
 
-def prepare_multitask_sdk(
-    *, project_root: Path, assets_root: Path, checkpoint_url: str | None
-) -> tuple[Path, Path]:
-    """Resolve the bundled SDK and download its checkpoint into the model cache."""
-    sdk_root = project_root / "src"
-    if not (sdk_root / "volleyball_sdk" / "__init__.py").is_file():
-        message = f"bundled Volleyball SDK package is missing: {sdk_root / 'volleyball_sdk'}"
-        raise FileNotFoundError(message)
-    checkpoint = assets_root / "volleyball_multitask" / "best.pth"
-    if checkpoint_url:
-        download(checkpoint_url, checkpoint, "Volleyball multitask checkpoint")
-    validate_file(checkpoint, "Volleyball multitask checkpoint")
-    return sdk_root, checkpoint
-
-
 def main() -> None:
-    """Prepare the base models and optional nested-part ReID stack."""
+    """Prepare the base models and the optional nested-part ReID stack."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets-root", type=Path, required=True)
-    parser.add_argument(
-        "--multitask-checkpoint-url", default=os.environ.get("VOLLYAI_MULTITASK_CHECKPOINT_URL")
-    )
     parser.add_argument("--osnet-url")
     parser.add_argument("--dino-url")
     parser.add_argument("--with-reid", action="store_true")
@@ -133,12 +114,6 @@ def main() -> None:
 
     assets_root = args.assets_root.resolve()
     assets_root.mkdir(parents=True, exist_ok=True)
-    multitask_root, multitask_checkpoint = prepare_multitask_sdk(
-        project_root=Path(__file__).resolve().parents[1],
-        assets_root=assets_root,
-        checkpoint_url=args.multitask_checkpoint_url,
-    )
-
     smp_root = assets_root / "selective-mask-propagation"
     download_repository(SMP_ARCHIVE_URL, smp_root, "Selective Mask Propagation")
     osnet_checkpoint = (
@@ -151,8 +126,6 @@ def main() -> None:
     download(args.osnet_url or OSNET_CHECKPOINT_URL, osnet_checkpoint, "Sports OSNet")
 
     result = {
-        "multitask_sdk_root": str(multitask_root),
-        "multitask_checkpoint": str(multitask_checkpoint),
         "smp_root": str(smp_root),
         "osnet_checkpoint": str(osnet_checkpoint),
     }

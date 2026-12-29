@@ -31,30 +31,11 @@ class Settings(BaseSettings):
     # One rally is watched, one is lifted into 3D, and the next is loaded so nobody waits for it.
     analysis_concurrency: int = Field(default=3, ge=1, le=4)
     device: str = "cuda:0"
-    detector_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
-    reid_every: int = Field(default=1, ge=1, le=30)
-    # "multitask" is the previous model; nothing uses it unless it is asked for.
-    analysis_model: Literal["multitask", "unified", "perframe"] = "perframe"
     motion_spool: Path | None = None
     perframe_root: Path = Path(".models/perframe")
     perframe_batch_size: int = Field(default=14, ge=1, le=64)
     # Host-provided module that runs layers of that model faster, made for the card and the weights.
     perframe_accelerator: Path | None = None
-    # Host-provided unified model; falls back to the rally scan assets, which use the same weights.
-    unified_batch_size: int = Field(default=8, ge=1, le=64)
-    multitask_sdk_root: Path = Path("src")
-    multitask_checkpoint: Path = Path(".models/volleyball_multitask/best.pth")
-    multitask_config: Path | None = None
-    multitask_batch_size: int = Field(default=4, ge=1, le=64)
-    multitask_fp16: bool = True
-    multitask_warmup: bool = True
-    local_tracker: Literal["model", "deep_eiou", "harmonic"] = "model"
-    local_sam3_enabled: bool = True
-    local_sam3_python: Path = Path(
-        "../volley-ai/upstream/selective-mask-propagation/.venv/Scripts/python.exe"
-    )
-    local_sam3_bridge: Path = Path("scripts/run_selective_sam3.py")
-    local_sam3_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
     # Provider Work v2 feature extraction is capability-gated for staged rollout.
     reid_feature_enabled: bool = False
     reid_association_enabled: bool = False
@@ -76,8 +57,6 @@ class Settings(BaseSettings):
     reid_feature_candidate_frames: int = Field(default=60, ge=6, le=240)
     reid_feature_selected_frames: int = Field(default=6, ge=1, le=24)
     reid_feature_min_frame_gap: int = Field(default=8, ge=1, le=120)
-    multitask_pose_keypoint_confidence: float = Field(default=0.3, ge=0.0, le=1.0)
-    multitask_pose_minimum_keypoints: int = Field(default=4, ge=1, le=17)
     prewarm_models: bool = True
     write_debug_artifacts: bool = False
     smp_root: Path = Path("../volley-ai/upstream/selective-mask-propagation")

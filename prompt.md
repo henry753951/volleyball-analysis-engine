@@ -71,8 +71,6 @@ curl -fsSL \
       --mode docker \
       --server-url "$VOLLEYAI_SERVER_URL" \
       --token "$VOLLEYAI_WORKER_TOKEN" \
-      --multitask-checkpoint-url \
-      'https://huggingface.co/Henry753951/volleyball-analysis-multitask-v2/resolve/main/best.pth?download=true' \
       --osnet-url \
       'https://huggingface.co/datasets/holma91/SAM-Deep-EIoU/resolve/main/checkpoints/osnet_sports.pth.tar?download=true' \
       --gpu-ids 0,1
@@ -81,8 +79,8 @@ curl -fsSL \
 Change `--gpu-ids` to the physical GPUs selected for this host. The installer starts one worker per
 selected GPU; each container sees its assigned device as `cuda:0`.
 
-The SDK is already bundled at `src/volleyball_sdk/`. Do not provide an SDK URL, manifest URL, SHA,
-Git LFS checkout, or `uv` command on the host.
+The private models are not downloaded. They must already lie in the model directory, as `perframe` and
+`mono`; without them the worker does not start. The host needs no `uv` command.
 
 For CPU-only deployment, omit `--gpu-ids` and add:
 

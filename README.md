@@ -16,7 +16,7 @@ canonical clip
 ```
 
 The engine never reads Contract Lab tracking, ball or court JSON as inference output. Contract Lab
-and `sdk-analysis-visual-v5` are reference material only. Human `clip_pts`, `clip_time_us` and
+is reference material only. Human `clip_pts`, `clip_time_us` and
 `clip_frame_index` values remain immutable anchors from the incoming job. Job 2.0 segment
 boundaries define analysis coverage; optional human X contacts are hints, not synthetic serve/end
 events. Legacy Job 1.1 remains accepted for historical queued work.
@@ -30,35 +30,20 @@ prototype. Per-frame embeddings remain transient and are never written to the re
 also exports simultaneous-track cannot-links so a downstream match/roster identity service can
 consolidate clips without rewriting clip-local track IDs.
 
-## Analysis models
+## The perception model
 
-`VOLLYAI_ANALYSIS_MODEL` selects the model that supplies people, poses, actions, ball, court and
-group activity. Tracking, contacts, association and the wire format are shared.
-
-| Value | Model | Assets |
-|---|---|---|
-| `perframe` (default) | Host per-frame predictor, tracker and court. Mono uses its ball centers. | `VOLLYAI_PERFRAME_ROOT` |
-| `multitask` | Volleyball inference SDK v2, five centered frames | `VOLLYAI_MULTITASK_CHECKPOINT` |
-| `unified` | One frame plus two earlier motion frames | `VOLLYAI_RALLY_SCAN_ROOT` |
+One host-provided model supplies people, poses, actions, ball, court and group activity for every
+frame, and follows the players (`VOLLYAI_PERFRAME_ROOT`). Mono uses its ball centers.
 
 The scan worker samples the per-frame predictor at lower frequency. The analysis worker
 processes each cropped video once at source rate. The two workers have independent state.
 Mount the private model directory (including `infer.py` and `weights/`) read-only.
-Missing assets stop startup. The worker never switches perception models on failure.
-
-The legacy unified model is supplied by the host and must not be redistributed. Its people are correct at
-lower scores than the tracker expects, so the provider calibrates them before tracking.
+Missing assets stop startup.
 
 Contacts come from splitting the whole ball track into free flights. The split bridges the short
 moment in which the hands hide the ball, and a stray detection does not create a contact.
 
-## One model for people, court and ball, then the third dimension
-
-The host-provided perception model supplies players, poses, actions, the court and the 2D ball.
-Players are followed with its own identity vectors (`VOLLYAI_LOCAL_TRACKER=model`). They describe
-the moment, so they decide between neighbouring frames and short breaks, and broken tracks are
-joined after the clip. The court comes from the model as well; a measured court is only used when
-the model finds none in most frames of a known fixed camera.
+## Names, processes and the third dimension
 
 `VOLLYAI_NUMBER_READER_WEIGHTS` points to the public PARSeq weights (`parseq-bb5792a6.pt`, Apache-2.0,
 from the releases of baudm/parseq). With them the engine reads shirt numbers and reports the certain
@@ -92,16 +77,9 @@ Without marks the touches are found first: a small model (`touch_signs.py`, `tou
 the ball, the hands and the actions around every frame, and the likeliest sequence for a whole rally
 is kept. `scripts/fit_touches.py` fits it. A ball that lands is recognized and not reported as a touch.
 
-## Positions of jumping players
-
-A picture point becomes a court position by assuming that it lies on the floor, so a jumping
-player used to move about two metres away from the camera. A jump is now recognized by the feet
-and the head rising together, gradually, for up to a second. Its frames take the straight line
-between take-off and landing. A jump that the track does not see to its end is left as it is.
-
 ## Courts of fixed cameras
 
-Neither model finds the court from a corner camera. A camera that does not move can be measured
+The model does not find the court from a corner camera. A camera that does not move can be measured
 once instead: `scripts/add_fixed_court.py` stores its background features and court in
 `VOLLYAI_FIXED_COURT_ROOT`. A clip whose background matches that camera from its first to its last
 frame takes over the measured court; every other clip keeps the court of the model. Moving a
@@ -152,33 +130,14 @@ unset on other hosts. Normal analysis and ReID use the standard provider artifac
 
 ## Repository layout
 
-The worker repository contains the inference SDK directly under `src/volleyball_sdk/`; the Docker
-image packages that code directly. The multitask checkpoint is downloaded from a Hugging Face file
-URL into `.models/volleyball_multitask/`. The central repository remains a build-time dependency
-and is cloned inside Docker, so an operator does not need sibling checkouts.
+The central repository is a build-time dependency and is cloned inside Docker, so an operator does
+not need sibling checkouts.
 
 ```text
 H:\Repos\
 ├── volleyball-monitoring-ai\
 └── volleyball-analysis-engine\
 ```
-
-The bundled SDK is loaded from `src/volleyball_sdk` during local runs and copied to `/app/src` in
-the Docker image. `best.pth` is the only private model asset supplied by URL and is mounted at
-`/models/volleyball_multitask/best.pth`.
-
-### Local ID tracking and selective SAM3
-
-`VOLLYAI_LOCAL_TRACKER=deep_eiou` uses the reference DeepEIOU implementation from
-`VOLLYAI_SMP_ROOT` and computes OSNet for every person detection. `VOLLYAI_LOCAL_SAM3_ENABLED=true`
-adds out-of-process SAM3 correction only when the upstream margin/gap detector opens an ambiguity
-window. The bridge uses `VOLLYAI_LOCAL_SAM3_PYTHON`, so its SAM3/PyTorch environment stays isolated
-from the multitask worker environment. A missing runtime, timeout, decode mismatch, or invalid
-co-visible rename keeps the complete DeepEIOU output and records the fallback in result metadata.
-
-The local launcher enables this path by default. Use `-DisableLocalSam3` or
-`volleyball-analysis-worker --disable-local-sam3` to keep DeepEIOU without SAM3. Docker Compose keeps
-SAM3 off until the separate runtime and weights are intentionally packaged or mounted.
 
 ## First-time setup on this machine
 
@@ -188,15 +147,12 @@ The defaults point at the assets supplied for this project:
 .\scripts\setup-dev.ps1
 ```
 
-This validates the bundled `src\volleyball_sdk` and the downloaded `.models\volleyball_multitask\best.pth`, installs CUDA 13.0
-PyTorch and model dependencies with `uv`, then strictly loads and warms the multitask model plus
-the retained OSNet tracking encoder. Use `-TorchBackend cpu` for CPU-only setup.
+This installs CUDA 13.0 PyTorch and the dependencies with `uv`, then loads the per-frame model from
+`.models\perframe`. Use `-TorchBackend cpu` for CPU-only setup.
 
-The SDK samples five-frame centered clips with its configured temporal spacing and emits one result
-for every target frame. Court60 uses ten semantic anchors plus fifty deterministic edge samples;
-all sixty points map to the existing 18 x 9 metre court. COCO-17 visibility is preserved as pose
-confidence. Group activity is written to `AnalysisData.extensions.group_activity` with its provider
-taxonomy, but no server or UI behavior interprets it yet.
+Court60 uses ten semantic anchors plus fifty deterministic edge samples; all sixty points map to the
+18 x 9 metre court. Group activity is written to `AnalysisData.extensions.group_activity` with its
+provider taxonomy, but no server or UI behavior interprets it yet.
 
 Strictly load all checkpoints and inspect a clip:
 
@@ -219,7 +175,7 @@ optional standalone key-point JSON list can replace `job.key_points` for manual 
   -Output ".\outputs\sample"
 ```
 
-For a latency benchmark that omits developer-only image/video rendering while preserving the full
+For a latency benchmark that omits the developer files while preserving the full
 typed result and VOV1 overlay, add `-Prewarm -NoDebugArtifacts`. The generated `benchmark.json`
 separates model warmup from job wall time and reports effective FPS and real-time factor.
 
@@ -231,22 +187,11 @@ outputs/sample/
 ├── overlay.vov1
 ├── offline-run.json
 ├── inference-manifest.json
-├── visualization-manifest.json
 ├── tracks.jsonl
 ├── ball.jsonl
 ├── court.jsonl
-├── actions.jsonl
-├── preview-first-complete.jpg
-├── preview-terminal-path.jpg
-└── overlay-preview.mp4
+└── actions.jsonl
 ```
-
-The preview artifacts retain the Contract Lab `sdk-analysis-visual-v5` layout for direct visual
-comparison, but use production-oriented names. Their contents come from the current
-multitask-v2, tracking and ReID run.
-`overlay-preview.mp4` uses the same 1920x1080 layout: a 1280x720 match
-view, 640x720 event panel and 1920x360 canonical-court panel. FFmpeg encodes H.264/yuv420p,
-preserves available AAC audio and writes `+faststart` metadata.
 
 For a manually edited marker file, pass either a JSON array of `KeyPointInput` objects or an
 object shaped as `{ "key_points": [...] }`:
@@ -274,9 +219,9 @@ downloads and verifies its canonical clip, runs the shared pipeline, reports pro
 typed result through the authenticated callback.
 
 The supported deployment path is Ubuntu-first. The installer downloads the bootstrap archive and
-public model assets, while the Docker build hydrates the bundled SDK/checkpoint and clones the
-central repository internally. It persists the WSS endpoint and token in a local protected
-environment file and starts one Docker worker per selected GPU. See the deployment runbook:
+public model assets, while the Docker build clones the central repository internally. It persists the
+WSS endpoint and token in a local protected environment file and starts one Docker worker per
+selected GPU. See the deployment runbook:
 
 - [Ubuntu deployment](docs/UBUNTU_DEPLOY.md)
 
@@ -290,16 +235,14 @@ curl -fsSL https://raw.githubusercontent.com/henry753951/volleyball-analysis-eng
       --mode docker \
       --server-url 'wss://volleyai.hsulab.net/api/v2/ai/providers/ws' \
       --token 'vmai_replace-with-worker-token' \
-      --multitask-checkpoint-url 'https://huggingface.co/Henry753951/volleyball-analysis-multitask-v2/resolve/main/best.pth?download=true' \
       --osnet-url 'https://huggingface.co/datasets/holma91/SAM-Deep-EIoU/resolve/main/checkpoints/osnet_sports.pth.tar?download=true' \
       --gpu-ids 0,1
 ```
 
 The recommended `--server-url` value is the complete WebSocket endpoint:
 `wss://volleyai.hsulab.net/api/v2/ai/providers/ws`. The installer also accepts the base URL
-`https://volleyai.hsulab.net/` and normalizes it to the same endpoint. The command includes the
-project's Hugging Face resolve URL for `best.pth` and the concrete public OSNet URL. The SDK code
-is bundled in the repository, so no SDK path, manifest URL or SHA argument is required. Use
+`https://volleyai.hsulab.net/` and normalizes it to the same endpoint. The private models
+must already be in `.models/perframe` and `.models/mono`; they are never downloaded. Use
 `--torch-backend cpu` for CPU-only Docker.
 
 Remove worker processes and containers while retaining source, token and model assets:
@@ -318,10 +261,8 @@ Template links:
 - [Ubuntu uninstaller](scripts/uninstall-ubuntu.sh)
 - [combined Ubuntu Docker deployment and model guide](docs/UBUNTU_DEPLOY.md)
 
-Models are prewarmed before the worker advertises readiness. Production jobs skip heavy developer
-preview rendering by default; download, analysis, and completion durations are logged separately.
-The temporal multitask model produces detector, action, court, pose and group evidence for every
-target frame. Velocity-aware tracking only bridges an isolated detector miss.
+Models are prewarmed before the worker advertises readiness. Production jobs skip the developer
+files by default; download, analysis, and completion durations are logged separately.
 
 For the local Docker Compose central server, create a managed Worker Token and start the worker in
 one command. The token is passed only through the child-process environment and is not written to
@@ -339,6 +280,4 @@ uv run pyright
 uv run pytest
 ```
 
-The model source and checkpoint are trusted local assets supplied by the project owner. The engine
-requires Volleyball inference schema `2.0`; the SDK loader enforces at least 98 percent compatible
-checkpoint tensor coverage before the worker can advertise readiness.
+The model source and checkpoint are trusted local assets supplied by the project owner.

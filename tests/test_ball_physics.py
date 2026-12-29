@@ -124,3 +124,33 @@ def test_stretches() -> None:
     """Neighbouring frames are told as one stretch."""
     assert stretches([5, 1, 2, 3]) == [(1, 3), (5, 5)]
     assert stretches([]) == []
+
+
+def test_a_serve_at_the_very_start_of_a_film() -> None:
+    """Nobody saw the ball before it, and the rest of the path is there all the same."""
+    ball = keep_moving(
+        way(0, 60),
+        [(0, 100, still_camera(100))],
+        {},
+        [Touch(0, "serve", (4.0, 3.0))],
+        flights=[],
+        frames=100,
+        fps=FPS,
+    )
+    assert set(range(61)) <= set(ball.positions)
+
+
+def test_what_comes_after_a_cut_is_another_ball() -> None:
+    """After the last touch the replay begins; no throw leads over to it."""
+    before = way(10, 40)
+    replay = dict.fromkeys(range(80, 90), (3.0, 2.0, 4.0))
+    ball = keep_moving(
+        {**before, **replay},
+        [(0, 70, still_camera(70)), (70, 100, still_camera(100))],
+        {},
+        [Touch(10, "spike", (4.0, 3.0))],
+        flights=[],
+        frames=100,
+        fps=FPS,
+    )
+    assert not any(70 <= frame < 80 for frame in ball.positions)

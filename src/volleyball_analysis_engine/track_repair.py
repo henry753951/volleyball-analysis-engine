@@ -7,6 +7,7 @@ afterwards. Nothing is detected here; short holes are bridged from both of their
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -15,11 +16,17 @@ from typing import Any, cast
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment  # pyright: ignore[reportUnknownVariableType]
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import (  # pyright: ignore[reportMissingTypeStubs]
+    connected_components,  # pyright: ignore[reportUnknownVariableType]
+)
 
 type Person = dict[str, Any]
 type Vector = NDArray[np.float64]
 
 PLAYER = "player"
+SERVING = frozenset({"serve", "serve run-up", "toss"})
+SERVES_SECONDS = 0.1
 # All distances are shares of the height of the person in the picture.
 STEP = 0.22
 SLACK = 0.3
@@ -28,6 +35,8 @@ LINK_SECONDS = 1.5
 SWAP_COST = 0.35
 SIZE_COST = 1.5
 FORBIDDEN = 1e6
+LARGEST_TABLE = 4_000_000
+"""Links to choose from at once. A tracker that loses everybody all the time gets the cheapest."""
 DUPLICATE_IOU = 0.6
 DUPLICATE_POSE = 0.12
 SPEED_FRAMES = 8
@@ -140,24 +149,55 @@ def _cost(before: _Piece, after: _Piece, reach: int) -> float:
     return cost if cost < 1 + SWAP_COST else FORBIDDEN
 
 
+def _best_links(links: Mapping[tuple[int, int], float], count: int) -> dict[int, int]:
+    """Choose the links that cost least together; everybody can also stay alone.
+
+    Pieces that no chain of links connects cannot take each other's place, so every group is solved
+    by itself. One table for all of a long shot with a restless tracker would fill the memory.
+    """
+    if not links:
+        return {}
+    first, second = np.array(list(links)).T
+    graph = coo_array((np.ones(len(links)), (first, second)), shape=(count, count))
+    groups = cast("list[int]", connected_components(graph, directed=False)[1])
+    members: dict[int, list[tuple[int, int]]] = {}
+    for link in links:
+        members.setdefault(int(groups[link[0]]), []).append(link)
+    following: dict[int, int] = {}
+    for group in members.values():
+        befores, afters = sorted({i for i, _ in group}), sorted({j for _, j in group})
+        rows, columns = len(befores), len(afters)
+        if rows * columns > LARGEST_TABLE:
+            taken: set[int] = set()
+            for i, j in sorted(group, key=lambda link: links[link]):
+                if i not in following and j not in taken and links[i, j] < 2 * (1 + SWAP_COST):
+                    following[i] = j
+                    taken.add(j)
+            continue
+        table = np.zeros((rows + columns, columns + rows))
+        table[:rows, :columns] = FORBIDDEN
+        table[:rows, columns:] = table[rows:, :columns] = 1 + SWAP_COST
+        for i, j in group:
+            table[befores.index(i), afters.index(j)] = links[i, j]
+        chosen = cast("tuple[Vector, Vector]", linear_sum_assignment(table))
+        for at, to in zip(*(side.tolist() for side in chosen), strict=True):
+            if at < rows and to < columns and (befores[at], afters[to]) in links:
+                following[befores[at]] = afters[to]
+    return following
+
+
 def _joined(pieces: list[_Piece], reach: int) -> list[_Piece]:
     """Give every end at most one beginning, the best choice for all of them together."""
     pieces = sorted(pieces, key=lambda p: p.frames[0])
     count = len(pieces)
-    costs = np.full((count, count), FORBIDDEN)
+    begins = [piece.frames[0] for piece in pieces]
+    links: dict[tuple[int, int], float] = {}
     for i, before in enumerate(pieces):
-        for j, after in enumerate(pieces):
-            if i != j and after.frames[0] > before.frames[-1]:
-                costs[i, j] = _cost(before, after, reach)
-    # Everybody can also stay alone.
-    square = np.full((count * 2, count * 2), 0.0)
-    square[:count, :count] = costs
-    square[:count, count:] = square[count:, :count] = 1 + SWAP_COST
-    starts, ends = cast("tuple[Vector, Vector]", linear_sum_assignment(square))
-    chosen = {int(i): int(j) for i, j in zip(starts, ends, strict=True)}
-    following = {
-        i: j for i, j in chosen.items() if i < count and j < count and costs[i, j] < FORBIDDEN
-    }
+        end = before.frames[-1]
+        for j in range(bisect_right(begins, end), bisect_right(begins, end + reach)):
+            if (cost := _cost(before, pieces[j], reach)) < FORBIDDEN:
+                links[i, j] = cost
+    following = _best_links(links, count)
     result: list[_Piece] = []
     for start in sorted(set(range(count)) - set(following.values())):
         whole = _Piece(pieces[start].source)
@@ -187,6 +227,13 @@ def _between(first: Person, second: Person, share: float) -> Person:
     return person
 
 
+def _plays(piece: _Piece, fps: float) -> bool:
+    """Tell a player. Who waits behind the line to serve is a line judge to the model."""
+    if sum(p["role"] == PLAYER for p in piece.people) * 2 > len(piece.people):
+        return True
+    return sum(p.get("detail") in SERVING for p in piece.people) > SERVES_SECONDS * fps
+
+
 def repair_shot(rows: Sequence[Mapping[str, Any]], fps: float, first_track: int = 1) -> int:
     """Write the players of one uninterrupted shot to `row["players"]`; return the next number.
 
@@ -197,8 +244,7 @@ def repair_shot(rows: Sequence[Mapping[str, Any]], fps: float, first_track: int 
     players = [
         piece
         for piece in pieces
-        if len(piece.frames) >= min(keep, max(1, len(rows) // 2))
-        and sum(p["role"] == PLAYER for p in piece.people) * 2 > len(piece.people)
+        if len(piece.frames) >= min(keep, max(1, len(rows) // 2)) and _plays(piece, fps)
     ]
     players.sort(key=lambda p: (-len(p.frames), p.frames[0]))
     crowd = np.zeros(len(rows), int)

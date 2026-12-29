@@ -200,13 +200,16 @@ def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         return [rally_scan.Sample(segments[0].start_us + i * 200_000, image) for i in range(3)]
 
     monkeypatch.setattr(rally_scan, "sample_frames", sample)
-    assert scanner.scan([SourceSegment(tmp_path / "a", 0, 10_000_000, "a")]) == []
+    assert scanner.scan([SourceSegment(tmp_path / "a", 0, 600_000, "a")]) == []
     assert scanner.has_seen("a", 0)
-    assert not scanner.has_seen("a", 10_000_000)
+    assert not scanner.has_seen("a", 600_000)
     scanner.scan(
         [
-            SourceSegment(None, 0, 10_000_000, "a"),
-            SourceSegment(tmp_path / "b", 10_000_000, 20_000_000, "b"),
+            SourceSegment(None, 0, 600_000, "a"),
+            SourceSegment(tmp_path / "b", 600_000, 1_200_000, "b"),
         ]
     )
     assert runner.batches == [2, 1, 2, 1]
+    # Half a second of a piece of ten could be read: the next look opens it again.
+    scanner.scan([SourceSegment(tmp_path / "c", 0, 10_000_000, "c")])
+    assert not scanner.has_seen("c", 0)

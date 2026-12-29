@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from volleyball_analysis_engine.ball_correction import correct_ball
+from volleyball_analysis_engine.ball_correction import CorrectedBall, correct_ball
 from volleyball_analysis_engine.film_clock import FilmClock, repeated_pictures
-from volleyball_analysis_engine.flight_fit import flight_places
+from volleyball_analysis_engine.flight_fit import Flight, flight_places
 from volleyball_analysis_engine.match_ball import match_ball
 from volleyball_analysis_engine.mono_ball import BallFlight
 from volleyball_analysis_engine.records import BallObservation
@@ -191,3 +191,48 @@ def test_the_picture_decides_where_the_ball_lands() -> None:
     # The stretch whose speed is shown lies on the way that is drawn.
     for since, *place in ball.path(hit):
         assert tuple(place) == ball.flight.positions[hit + round(since * FPS)]
+
+
+def test_the_speed_of_a_block_is_not_that_of_the_attack() -> None:
+    """The rebound begins three frames after the attack and is the only flight that is known."""
+    places = dict.fromkeys(range(140), (9.0, 4.0, 2.5))
+    rebound = Flight(
+        103,
+        130,
+        speed=np.asarray([0.0, 20.0, 0.0]),
+        rms_px=1.0,
+        share=1.0,
+        seen=tuple(range(103, 131)),
+        fits=tuple(range(103, 131)),
+        possible=True,
+    )
+    ball = CorrectedBall(BallFlight(places, FPS), (rebound,), np.arange(140) / FPS, {})
+    assert ball.leaving(100) is rebound
+    assert ball.leaving(100, before=103) is None
+    assert ball.speed(100, None, None, before=103) is None
+    assert ball.path(100, before=103)[-1][0] == pytest.approx(3 / FPS)
+
+
+def test_a_landing_that_nobody_saw_is_called_calculated() -> None:
+    """The flight is drawn on to the floor, but no picture shows the ball there."""
+    frames = 120
+    camera = _camera(frames)
+    times = np.arange(frames) / FPS
+    start, speed = np.asarray([3.0, 5.0, 3.0]), np.asarray([1.0, 14.0, 0.0])
+    fall = flight_places(start, speed, np.zeros(3), times)
+    lands = int(np.argmax(fall[:, 2] < 0.1))
+    sightings = {f: ball for f, ball in _seen(camera, fall).items() if f < lands - 12}
+    raw = {f: (float(y), float(x), float(z)) for f, (x, y, z) in enumerate(fall[: lands - 12])}
+    ball = correct_ball(
+        BallFlight(raw, FPS, cameras=((0, frames, camera),)),
+        sightings,
+        [(0, "spiking", (5.0 / 18, 3.0 / 9))],
+        frames=frames,
+        size=(WIDTH, HEIGHT),
+    )
+    floor = ball.lands_after(0)
+    assert floor is not None
+    assert abs(floor - lands) <= 2
+    assert ball.bounce is None
+    assert floor in ball.calculated
+    assert 5 not in ball.calculated

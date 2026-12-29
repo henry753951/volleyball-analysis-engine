@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
@@ -22,12 +23,15 @@ from .background_reader import BackgroundReader
 from .rally_finder import find_play
 from .rally_signs import ball_place, sample_signs
 
+LOGGER = logging.getLogger(__name__)
+
 # Existing server namespace for player/ball proposals, independent of model weights.
 RECIPE = "rally-scan/player-ball-temporal-v1"
 RATE_HZ = 5
 STEP_US = 1_000_000 // RATE_HZ
 SAMPLE_SIZE = (1280, 720)
 REMEMBERED_SEGMENTS = 600
+LOST_END_US = 1_000_000
 CONTEXT_SAMPLES = 40
 """Samples that the model sees together: a serve or a pause is told by what surrounds it."""
 LEAD_US = 1_200_000
@@ -173,7 +177,11 @@ class RallyScanner:
         with closing(BackgroundReader(batches)) as reader:
             for batch in reader:
                 observations.extend(self.observe(batch))
-        if key is not None:
+        last_us = observations[-1].time_us if observations else segment.start_us
+        if segment.end_us - last_us > LOST_END_US:
+            LOGGER.warning("%s ends %.1f s early", segment.key, (segment.end_us - last_us) / 1e6)
+        elif key is not None:
+            # A file that could be read only in part is opened again the next time.
             self._seen[key] = observations
             while len(self._seen) > REMEMBERED_SEGMENTS:
                 self._seen.popitem(last=False)

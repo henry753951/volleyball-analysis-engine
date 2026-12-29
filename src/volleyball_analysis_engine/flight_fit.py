@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
+from statistics import median
 
 import numpy as np
 from numpy.typing import NDArray
@@ -252,11 +253,8 @@ class _Rally:
         near = [
             f - self.first for f in range(at - 3, at + 4) if 0 <= f - self.first < len(self.deep)
         ]
-        depths = [self.depth[f] for f in near if self.deep[f]]
-        if (
-            not depths
-            or abs(float(np.linalg.norm(way)) - float(np.median(depths))) > MOST_DEPTH_OFF_M
-        ):
+        depths = [float(self.depth[f]) for f in near if self.deep[f]]
+        if not depths or abs(float(np.linalg.norm(way)) - median(depths)) > MOST_DEPTH_OFF_M:
             return None
         return float(place[0]), float(place[1])
 
@@ -366,9 +364,12 @@ class _Rally:
         ways = np.einsum("nij,nj->ni", self.axes[at], places - self.camera.center)
         scale = self.focal[at] / np.maximum(ways[:, 2], 1.0)
         # Beside the way counts in full, along it only what a frame more or less cannot explain.
-        step = flight.speed / self.fps * self.jitter
-        late = np.hypot(*np.einsum("nij,j->ni", self.axes[at][:, :2], step).T) * scale
-        aside = np.hypot(ways[:, 0], ways[:, 1]) * scale / np.hypot(1.0, late / PIXEL_SIGMA / 2)
+        step = np.einsum("nij,j->ni", self.axes[at][:, :2], flight.speed / self.fps * self.jitter)
+        late = np.hypot(step[:, 0], step[:, 1])
+        way = step / np.maximum(late, 1e-9)[:, None]
+        along = (ways[:, 0] * way[:, 0] + ways[:, 1] * way[:, 1]) * scale
+        across = (ways[:, 0] * way[:, 1] - ways[:, 1] * way[:, 0]) * scale
+        aside = np.hypot(across, along / np.hypot(1.0, late * scale / PIXEL_SIGMA / 2))
         return np.minimum(aside, FARTHEST_PX)
 
     def _fit(self, edges: Sequence[int], *, guard: int, rounds: int = ROUNDS) -> list[Flight]:

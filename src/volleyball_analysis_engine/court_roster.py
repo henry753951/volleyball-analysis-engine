@@ -20,6 +20,8 @@ from scipy.ndimage import (  # pyright: ignore[reportMissingTypeStubs]
 )
 from scipy.optimize import linear_sum_assignment  # pyright: ignore[reportUnknownVariableType]
 
+from .track_repair import SERVING
+
 type Person = dict[str, Any]
 type Array = NDArray[np.float64]
 
@@ -37,7 +39,6 @@ COACH_M, FRONT_M = 0.7, 2.8
 """Coaches stay away from the net, and their place is this much less certain."""
 WATCHER, SERVER, VISITOR = -1.0, 0.2, 0.5
 """Worth of a second outside the court: a watcher, a server who waits, somebody who moves."""
-SERVING = frozenset({"serve", "serve run-up", "toss"})
 HANDS = [9, 10]
 HOLD, HOLD_S = 0.45, 0.1
 """The ball is this near to a hand, in heights of the person, for this long."""

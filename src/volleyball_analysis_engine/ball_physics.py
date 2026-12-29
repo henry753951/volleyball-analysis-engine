@@ -261,9 +261,16 @@ class _Mover:
         """Smooth what no flight explains: there every frame was measured alone and trembles."""
         sure = {f for flight in self.sure for f in range(flight.first, flight.last + 1)}
         loose = [f for f in self.positions if f not in sure]
+        shots = {frame: self.shot(frame) for frame in self.positions}
         for reduce in (np.median, np.mean):
-            now = {f: np.asarray(place) for f, place in self.positions.items()}
+            everything = {f: np.asarray(place) for f, place in self.positions.items()}
             for frame in loose:
+                # Nothing on the other side of a cut says where the ball is here.
+                now = {
+                    f: everything[f]
+                    for f in range(frame - 3, frame + 4)
+                    if f in everything and shots[f] is shots[frame]
+                }
                 around = [now[f] for f in range(frame - 3, frame + 4) if f in now]
                 even = min(frame - min(f for f in range(frame - 3, frame + 1) if f in now), 3)
                 even = min(even, max(f for f in range(frame, frame + 4) if f in now) - frame)
@@ -368,7 +375,7 @@ class _Mover:
         # How far away he stands is not exactly known: the ball in the hand meets the ball hit.
         last = max(found, default=0)
         miss = np.zeros(3)
-        if leaves in self.positions and leaves - last <= BEFORE_HIT:
+        if found and leaves in self.positions and leaves - last <= BEFORE_HIT:
             ray = found[last] - camera.center
             away = float((_world(self.positions[leaves]) - found[last]) @ ray / (ray @ ray))
             miss = ray * away
@@ -417,7 +424,9 @@ def keep_moving(
     mover.calm()
     if first.kind == "serve":
         mover.hold(first)
-    mover.fill(first.frame, max(positions))
+    shot = mover.shot(last.frame)
+    # What another camera shows after the last touch is mostly the point once more.
+    mover.fill(first.frame, max(positions) if shot is None else min(max(positions), shot[1] - 1))
     mover.join()
     mover.fall(last.frame)
     kept = {f: place for f, place in sorted(mover.positions.items()) if 0 <= f < frames}

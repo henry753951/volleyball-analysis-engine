@@ -68,24 +68,35 @@ class CorrectedBall:
                 found[frame] = place
         return found
 
-    def leaving(self, frame: int) -> Flight | None:
-        """Return the flight that a touch at this frame begins."""
+    def leaving(self, frame: int, before: int | None = None) -> Flight | None:
+        """Return the flight that a touch at this frame begins, ahead of the touch `before`."""
         reach = SAME_TOUCH_S * self.flight.fps
-        near = [item for item in self.flights if item.good and abs(item.first - frame) <= reach]
+        near = [
+            item
+            for item in self.flights
+            if item.good
+            and abs(item.first - frame) <= reach
+            and (before is None or item.first < before)
+        ]
         return min(near, key=lambda item: abs(item.first - frame), default=None)
 
     def speed(
-        self, frame: int, measured: float | None, way: tuple[float, float] | None
+        self,
+        frame: int,
+        measured: float | None,
+        way: tuple[float, float] | None,
+        before: int | None = None,
     ) -> float | None:
         """Speed after a touch in metres per second.
 
         `measured` is what the first pictures after the touch say, `way` how many metres it is to
-        the next player and how many seconds the ball takes.
+        the next player and how many seconds the ball takes. The next touch is at `before`: what
+        leaves a block is not the speed of the attack.
         """
-        flight = self.leaving(frame)
+        flight = self.leaving(frame, before)
         if flight is None:
             # Without a flight that fits, the figure has at least to fit the way that is drawn.
-            drawn = self._drawn_speed(frame)
+            drawn = self._drawn_speed(frame, before)
             if measured is None or drawn is None:
                 return None
             return measured if 1 / AGREES < drawn / max(measured, 0.1) < AGREES else drawn
@@ -100,23 +111,27 @@ class CorrectedBall:
         seen = self.clock[flight.fits[-1]] - self.clock[flight.fits[0]]
         return speed if seen >= LEAST_ALONE_S else None
 
-    def _drawn_speed(self, frame: int) -> float | None:
-        way = self.path(frame)
+    def _drawn_speed(self, frame: int, before: int | None) -> float | None:
+        way = self.path(frame, before)
         if len(way) < 6:  # noqa: PLR2004
             return None
         # The first pictures may still belong to the hand.
         (start, *here), (end, *there) = way[2], way[-1]
         return float(np.linalg.norm(np.subtract(there, here))) / max(end - start, 1e-3)
 
-    def path(self, frame: int) -> list[tuple[float, float, float, float]]:
+    def path(
+        self, frame: int, before: int | None = None
+    ) -> list[tuple[float, float, float, float]]:
         """Seconds after a touch and the place of the ball then, for the start of its flight."""
-        flight = self.leaving(frame)
+        flight = self.leaving(frame, before)
         reach = round(SHOWN_S * self.flight.fps)
         first, last = (
             (frame, frame + reach)
             if flight is None
             else (flight.first, min(flight.last, flight.first + reach))
         )
+        if before is not None:
+            last = min(last, before)
         return [
             ((item - frame) / self.flight.fps, *self.flight.positions[item])
             for item in range(first, last + 1)
@@ -181,8 +196,18 @@ def correct_ball(
         positions, cameras, balls, played, flights=flights, frames=frames, fps=flight.fps
     )
     places = moving.positions
-    if bounce is not None and bounce.place is not None and bounce.frame in places:
-        places = meet(places, bounce.frame, (bounce.place[1], bounce.place[0], BALL_RADIUS_M))
+    calculated = set(moving.calculated)
+    for start, stop, _ in cameras:
+        # The last flight is drawn on to the floor, also when nobody saw the ball come down.
+        shown = max((frame for frame in balls if start <= frame < stop), default=start)
+        calculated.update(frame for frame in places if shown + 1 < frame < stop)
+    if bounce is not None and bounce.place is not None:
+        floor = (bounce.place[1], bounce.place[0], BALL_RADIUS_M)
+        places = (
+            meet(places, bounce.frame, floor)
+            if bounce.frame in places
+            else dict(sorted({**places, bounce.frame: floor}.items()))
+        )
     corrected = replace(
         flight,
         positions=places,
@@ -190,5 +215,5 @@ def correct_ball(
         metadata={**flight.metadata, "correction": "flights_v2"},
     )
     return CorrectedBall(
-        corrected, tuple(flights), clock, balls, moving.calculated, bounce and bounce.frame
+        corrected, tuple(flights), clock, balls, frozenset(calculated), bounce and bounce.frame
     )

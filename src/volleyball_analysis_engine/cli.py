@@ -6,7 +6,10 @@ import argparse
 import asyncio
 import json
 import logging
+import multiprocessing
+import os
 import shutil
+import signal
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -56,6 +59,7 @@ def main(argv: list[str] | None = None) -> None:
     arguments = _parser().parse_args(argv)
     settings = Settings()
     if arguments.command == "worker":
+        signal.signal(signal.SIGTERM, _end)
         asyncio.run(run_worker(settings))
         return
     if arguments.command == "offline":
@@ -63,6 +67,17 @@ def main(argv: list[str] | None = None) -> None:
         return
     if arguments.command == "doctor":
         _doctor(settings, arguments.clip, load_models=arguments.load_models)
+
+
+def _end(_signal: int, _frame: object) -> None:
+    """Stop at once; what is being worked on is offered again.
+
+    Nothing else ends the first process of a container, so that every restart used to wait two
+    minutes until it was killed.
+    """
+    for process in multiprocessing.active_children():
+        process.terminate()
+    os._exit(0)
 
 
 def worker_main() -> None:

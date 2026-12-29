@@ -628,7 +628,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
     court_finder = CourtFinder(scan_runner, FixedCourtLibrary.load(settings.fixed_court_root))
 
     async def handle_rally_scan(context: ProviderWorkContext) -> None:
-        if rally_scanner is None:
+        if rally_scanner is None or scan_runner is None:
             message = "rally scan handler was invoked while the capability is disabled"
             raise RuntimeError(message)
         request = RallyScanJobRequest.model_validate(context.work.request)
@@ -681,7 +681,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
 
         # A match that is followed live cannot wait for a whole rally analysis. The scan is small
         # and has its own copy of the model, so both run side by side.
-        rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        try:
+            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+        finally:
+            # It is still for most of a match, and the analysis needs that memory.
+            await asyncio.to_thread(scan_runner.rest)
         await context.complete(
             result_schema_version="1.0.0",
             artifacts=[build_rally_scan_artifact(request, rallies)],

@@ -383,6 +383,11 @@ class PerframeRunner:
         """Read consecutive BGR samples at their actual cadence, without filling skipped frames."""
         return list(self._rows(images, fps, None)) if images else []
 
+    def rest(self) -> None:
+        """Give back the working memory of the card until the next pictures come."""
+        if self._loaded is not None and self.device.startswith("cuda"):
+            _MODEL_THREAD.submit(importlib.import_module("torch").cuda.empty_cache).result()
+
     def _module(self) -> tuple[Any, Any, Any]:
         if self._loaded is None:
             message = "Per-frame predictor did not load"

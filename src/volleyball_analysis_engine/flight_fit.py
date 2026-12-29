@@ -249,7 +249,7 @@ class _Rally:
         ray = rotation.T @ np.linalg.inv(intrinsic) @ np.asarray([*picture, 1.0])
         if ray[2] >= 0:
             return None
-        way = ray * (BALL_RADIUS_M - self.camera.center[2]) / ray[2]
+        way: Array = ray * (BALL_RADIUS_M - self.camera.center[2]) / ray[2]
         place = self.camera.center + way
         near = [
             f - self.first for f in range(at - 3, at + 4) if 0 <= f - self.first < len(self.deep)

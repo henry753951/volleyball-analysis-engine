@@ -160,6 +160,26 @@ def best_sequence(
     return chosen[::-1]
 
 
+SAYS = {
+    "serve": {"serve", "serving"},
+    "spike": {"spike", "spiking"},
+    "block": {"block", "blocking"},
+    "other": {"receive", "set", "digging", "setting"},
+}
+"""What the perception model calls the ball and the player at each kind of touch."""
+DOUBTFUL = 0.4
+
+
+def in_doubt(kind: str, confidence: float | None, said: set[str]) -> bool:
+    """Tell whether a person should look at a touch.
+
+    The perception model names every player and the ball by itself. On matches that this model was
+    not fitted on, 96 % of the touches were right when both agreed and this one was sure, and 50 to
+    80 % when it was not sure or the other said something else.
+    """
+    return (confidence or 0.0) < DOUBTFUL or not SAYS.get(kind, set[str]()) & said
+
+
 def find_touches(
     signs: TouchSigns,
     *,

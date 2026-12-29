@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
@@ -65,7 +66,7 @@ from .records import (
     PersonPoseObservation,
     PlayerObservation,
 )
-from .touch_finder import FoundTouch, find_touches
+from .touch_finder import FoundTouch, find_touches, in_doubt
 from .touch_signs import TouchSigns
 
 ProgressReporter = Callable[[float, str], None]
@@ -288,7 +289,8 @@ class AnalysisPipeline:
         """Analyze one canonical clip while preserving every immutable anchor."""
         reporter: ProgressReporter = report or _noop_progress
         queued = perf_counter()
-        with self._watching:
+        shares = getattr(self.provider, "shares_the_card", False)
+        with nullcontext() if shares else self._watching:
             start = perf_counter()
             inferred = (
                 self.provider.infer(clip_path, job, reporter)
@@ -296,6 +298,7 @@ class AnalysisPipeline:
                 else self.provider.infer(clip_path, job, reporter, court=court)
             )
         model_end = perf_counter()
+        start += float(inferred.metadata.get("timing", {}).get("queue_seconds", 0.0))
         source_last_frame = inferred.frame_count - 1
         inferred = self._with_match_ball(
             inferred,
@@ -883,8 +886,8 @@ class AnalysisPipeline:
             previous_anchor = specs[index - 1].anchor if index > 0 else -1
             next_anchor = specs[index + 1].anchor if index + 1 < len(specs) else total_frames
             opens_rally = index == 0 and bool(job.boundaries)
-            attack = bool(index and attacks) and (
-                attacks[index].chance > ATTACK_THRESHOLD
+            attack = bool(attacks) and (
+                index > 0 and attacks[index].chance > ATTACK_THRESHOLD
                 if spec.kind is None
                 else spec.kind == "spike"
             )
@@ -1014,11 +1017,44 @@ class AnalysisPipeline:
                             if spec.anchor_origin == "ai_detected"
                             else ()
                         ),
+                        *(
+                            ("touch_in_doubt",)
+                            if found is not None
+                            and spec.kind is not None
+                            and in_doubt(
+                                spec.kind,
+                                spec.detection_confidence,
+                                self._said_about(spec.anchor, association, actions, phases, fps),
+                            )
+                            else ()
+                        ),
                     ],
                     "extensions": event_extensions,
                 }
             )
         return events, contact_suggestions
+
+    @staticmethod
+    def _said_about(
+        anchor: int,
+        association: HitAssociation,
+        actions: Mapping[tuple[int, int], ActionObservation],
+        phases: Mapping[int, str] | None,
+        fps: float,
+    ) -> set[str]:
+        """Collect what the perception model calls the hitter and the ball around a touch."""
+        said = {
+            (phases or {}).get(frame, "")
+            for frame in range(anchor - round(0.05 * fps), anchor + round(0.2 * fps) + 1)
+        }
+        if association.player is not None:
+            track, reach = association.player.source_track_id, round(0.12 * fps)
+            said.update(
+                action.label
+                for frame in range(anchor - reach, anchor + reach + 1)
+                if (action := actions.get((frame, track)))
+            )
+        return said
 
     @staticmethod
     def _with_serve(
@@ -1554,14 +1590,17 @@ class AnalysisPipeline:
             if end is not None and end[0] > anchor:
                 there_m = np.subtract(end[1].point, (place[1] * 9, place[0] * 18, HAND_HEIGHT_M))
                 way = float(np.linalg.norm(there_m)), (end[0] - anchor) / inferred.fps
-            speed = corrected.speed(anchor, launch and launch.speed_mps, way)
+            following_touch = stop + 1 if after is not None else None
+            speed = corrected.speed(
+                anchor, launch and launch.speed_mps, way, before=following_touch
+            )
             measured["speed_method"] = "sight_lines_v1"
             if speed is not None:
                 measured["speed_after_mps"] = round(speed, 1)
                 # Drawn from the path that is shown, so the measured stretch lies on it.
                 measured["speed_path"] = [
                     [round(after, 3), *(round(value, 2) for value in place_m)]
-                    for after, *place_m in corrected.path(anchor)
+                    for after, *place_m in corrected.path(anchor, following_touch)
                 ]
             if speed is None and label == "spiking":
                 # Too short before the block: no figure is better than the smoothed one.

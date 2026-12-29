@@ -20,6 +20,7 @@ from volleyball_analysis_engine.touch_finder import (
     KINDS,
     best_sequence,
     find_touches,
+    in_doubt,
     touch_model,
 )
 from volleyball_analysis_engine.touch_signs import TouchSigns
@@ -173,3 +174,11 @@ def test_a_found_block_keeps_its_name() -> None:
     assert label(blocks=True) == "blocking"
     assert label(blocks=None) == "blocking"
     assert label(blocks=False) == "digging"
+
+
+def test_a_touch_that_only_one_model_believes_in_is_in_doubt() -> None:
+    """Sure and confirmed is no doubt; unsure, or called something else, is one."""
+    assert not in_doubt("spike", 0.8, {"spiking", "waiting"})
+    assert in_doubt("spike", 0.3, {"spiking"})
+    assert in_doubt("spike", 0.9, {"setting"})
+    assert not in_doubt("other", 0.5, {"receive"})

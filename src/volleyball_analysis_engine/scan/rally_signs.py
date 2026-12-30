@@ -4,14 +4,12 @@ A few pictures a second are too few for the names that the perception model give
 the ball and of the teams, and in a hall it never saw they are wrong at any rate. So play is told
 from what can be measured: how many stand on each side, how fast they go, how many stand still, and
 whether the ball flies above everybody. No single sign tells a rally: players walk, throw balls
-back and warm up. So every sample gets one row with what was seen around it, from some seconds
-before to a few after.
+back and warm up. So `rally_model` reads them as a sequence.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from itertools import pairwise
 from typing import Any, cast
 
 import numpy as np
@@ -30,6 +28,10 @@ SIDESTEPS = frozenset({"side-step", "backwards"})
 BEHIND_M, FAR_BEHIND_M = 0.3, 5.0
 STEPS_IN_M, SERVES_WITHIN_M = 0.6, 6.0
 SERVES = SERVING | {"toss", "holds the ball"}
+LISTENING = frozenset({"ready", "side-step", "dig", "dive", "receive"})
+"""How the team waits that receives the serve."""
+AT_NET_M, DEEP_M = 2.5, 5.0
+SIDE_NAMES = ("players", "at the net", "deep", "depth", "spread", "listens", "stands", "server")
 AROUND_M = 0.5, 1.0
 """So far beside the long and the side line somebody still belongs to the court."""
 FASTEST = 8.0
@@ -37,8 +39,6 @@ FASTEST = 8.0
 JOGGING = 3.0
 MAX_STEP = 0.25
 """Share of the picture. A ball that jumps farther between two samples is another ball."""
-EDGES = (-6.0, -3.0, -1.6, -0.8, -0.3, 0.3, 0.8, 1.6, 3.0)
-"""Seconds beside the sample. Nothing later is used, so a live match waits no longer."""
 NAMES = (
     "ball seen",
     "ball score",
@@ -187,19 +187,54 @@ def ball_place(row: Row) -> tuple[float, float] | None:
     return None if center is None else (float(center[0]) / WIDTH, float(center[1]) / HEIGHT)
 
 
-def rally_table(times: Array, signs: Array, balls: Sequence[tuple[float, float] | None]) -> Array:
-    """Give every sample one row: the means of all signs in the windows around it."""
+def side_signs(row: Row) -> tuple[float, ...]:
+    """Say how the left and then the right side stand; who serves stands unlike who receives."""
+    placed = [player for player in _players(row) if player.get("court_xy_m") is not None]
+    signs: list[float] = []
+    for sign, server in zip((-1, 1), at_the_end_lines(row), strict=True):
+        team = [
+            player
+            for player in placed
+            if 0 < player["court_xy_m"][0] * sign <= NET_M + 1
+            and abs(player["court_xy_m"][1]) <= NET_M / 2 + 1
+        ]
+        depth = np.asarray([abs(player["court_xy_m"][0]) for player in team])
+        count = max(1, len(team))
+        signs += [
+            min(7, len(team)) / 6,
+            min(4, int((depth < AT_NET_M).sum())) / 3,
+            int((depth > DEEP_M).sum()) / 3,
+            float(depth.mean()) / NET_M if team else 0.0,
+            float(np.std([player["court_xy_m"][1] for player in team])) / 3 if team else 0.0,
+            sum(p.get("detail") in LISTENING or p.get("skill") == "receiving" for p in team)
+            / count,
+            sum(player.get("detail") == "stand" for player in team) / count,
+            min(3.0, server) / 2,
+        ]
+    return tuple(signs)
+
+
+def rally_inputs(
+    times: Array,
+    signs: Array,
+    balls: Sequence[tuple[float, float] | None],
+    cuts: Sequence[bool],
+    sides: Array,
+) -> Array:
+    """Put everything about the samples of one stretch side by side, one row for each sample."""
     signs = signs.copy()
+    ball = np.zeros((len(times), 4))
     speed = NAMES.index("ball speed")
-    for index in range(1, len(times)):
-        here, before, gap = balls[index], balls[index - 1], times[index] - times[index - 1]
-        if here is not None and before is not None and 0 < gap < 1:
-            step = float(np.hypot(here[0] - before[0], here[1] - before[1]))
-            signs[index, speed] = min(MAX_STEP, step) / MAX_STEP if step < 2 * MAX_STEP else 0.0
-    total = np.concatenate([np.zeros((1, signs.shape[1])), np.cumsum(signs, axis=0)])
-    columns: list[Array] = []
-    for first, last in pairwise(EDGES):
-        begin = np.searchsorted(times, times + first - 1e-6)
-        end = np.maximum(begin, np.searchsorted(times, times + last - 1e-6))
-        columns.append((total[end] - total[begin]) / np.maximum(1, end - begin)[:, None])
-    return np.concatenate(columns, axis=1)
+    for index, here in enumerate(balls):
+        if here is None:
+            continue
+        ball[index, :2] = 2 * (here[0] - 0.5), 2 * (here[1] - 0.5)
+        before = balls[index - 1] if index else None
+        if before is None or not 0 < times[index] - times[index - 1] < 1:
+            continue
+        across, down = here[0] - before[0], here[1] - before[1]
+        step = float(np.hypot(across, down))
+        if step < 2 * MAX_STEP:
+            signs[index, speed] = min(MAX_STEP, step) / MAX_STEP
+            ball[index, 2:] = 6 * across, 6 * down
+    return np.column_stack([signs, ball, np.asarray(cuts, dtype=float), sides])

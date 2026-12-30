@@ -1,34 +1,36 @@
 """Find the rallies of a match in a sparse scan.
 
-A small model says for every sample how likely the ball is in play, that somebody serves just now
+`rally_model` says for every sample how likely the ball is in play, that somebody serves just now
 and that the rally just ended. Then the whole stretch is read at once: the rallies are chosen that
-together fit best, with a pause between them that the rules of the game always leave.
+together fit best, with pauses between them as a match has them. After a dead ball the next serve
+comes in some twenty seconds; so a serve that nobody returned is believed when a pause would be too
+long without it, and play right after a dead ball is a replay or a ball thrown back.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections import deque
 from dataclasses import dataclass
-from functools import cache
-from importlib.resources import files
-from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .rally_signs import NAMES, rally_table
+from .rally_model import RallyModel, rally_model
 
 Array = NDArray[np.float64]
-WEIGHTS = "rally_weights.json"
-CLIP = 5.0
-READY = 1.0
+READY = 3.0
 """How readily play is believed: a rally too many is seen later, a missed one never."""
 COST = -1.0
-"""What a rally has to be worth at least. A broadcast shows an ace for three seconds between two
-close-ups; with 1.0 half of those were lost, for one false rally in a hundred less."""
-SHORTEST_S, LONGEST_S, PAUSE_S = 1.4, 75.0, 6.0
+"""What a rally has to be worth at least."""
+SHORTEST_S, LONGEST_S = 1.4, 75.0
 UNSURE = 1e-3
+PAUSE_S, PAUSE_SPREAD = 19.5, 0.3
+"""From the dead ball to the next serve. The middle of 460 pauses of four matches was 18 to 21
+seconds, whatever the hall, one in ten was shorter than 14 and none shorter than 9."""
+SHORTEST_PAUSE_S, LONGEST_PAUSE_S = 8.0, 300.0
+UNUSUAL = 0.1
+"""Share of the pauses that may be of any length: time-outs, challenges, a wet floor."""
+SERVER_BEFORE_S, SERVER_AFTER_S = 2.0, 0.6
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,102 +40,81 @@ class FoundRally:
     first: int
     last: int
     confidence: float
+    left_serves: float = 0.0
+    """Log odds."""
 
 
-@dataclass(frozen=True, slots=True)
-class RallyModel:
-    """Weights fitted by `scripts/fit_rallies.py`."""
-
-    mean: Array
-    scale: Array
-    networks: tuple[tuple[tuple[Array, Array], ...], ...]
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, Any]) -> RallyModel:
-        """Read what the fitting script wrote."""
-        if tuple(data["names"]) != NAMES:
-            message = "the rally weights were fitted on other signs; run scripts/fit_rallies.py"
-            raise ValueError(message)
-
-        def array(values: Sequence[Any]) -> Array:
-            return np.asarray(values, dtype=np.float64)
-
-        return cls(
-            array(data["mean"]),
-            array(data["scale"]),
-            tuple(
-                tuple((array(layer["weights"]), array(layer["bias"])) for layer in network)
-                for network in data["networks"]
-            ),
-        )
-
-    def chances(self, table: Array) -> Array:
-        """Chance of play, of a serve and of the end at every sample."""
-        scaled = np.clip((table - self.mean) / self.scale, -CLIP, CLIP)
-        total = np.zeros((len(table), 3))
-        for network in self.networks:
-            values = scaled
-            for index, (weights, bias) in enumerate(network):
-                values = (np.tanh(values) if index else values) @ weights + bias
-            total += 1.0 / (1.0 + np.exp(-values))
-        return total / len(self.networks)
-
-
-@cache
-def rally_model() -> RallyModel:
-    """Load the weights that ship with the engine."""
-    text = files(__package__).joinpath(WEIGHTS).read_text(encoding="utf-8")
-    return RallyModel.from_json(json.loads(text))
+def pause_fit(step_s: float) -> Array:
+    """How well pauses of 1, 2, 3... samples fit a match, as log odds beside the usual one."""
+    seconds = np.arange(1, round(LONGEST_PAUSE_S / step_s) + 1) * step_s
+    away = np.log(seconds / PAUSE_S) / PAUSE_SPREAD
+    usual = np.exp(-0.5 * away**2) / (seconds * PAUSE_SPREAD * np.sqrt(2 * np.pi))
+    other = np.where(seconds >= SHORTEST_PAUSE_S, UNUSUAL / LONGEST_PAUSE_S, 1e-9)
+    fit = np.log((1 - UNUSUAL) * usual + other)
+    return fit - fit.max()
 
 
 def best_rallies(chances: Array, step_s: float) -> list[FoundRally]:
     """Choose the rallies that together are likeliest, for samples of one cadence."""
     count = len(chances)
-    shortest, pause = max(1, round(SHORTEST_S / step_s)), round(PAUSE_S / step_s)
-    longest = round(LONGEST_S / step_s)
+    shortest, longest = max(1, round(SHORTEST_S / step_s)), round(LONGEST_S / step_s)
     play = np.clip(chances[:, 0], 1e-4, 1 - 1e-4)
-    gained = (np.log(play / (1 - play)) + READY) * step_s
-    inside = np.concatenate([[0.0], np.cumsum(gained)])
+    inside = np.concatenate([[0.0], np.cumsum((np.log(play / (1 - play)) + READY) * step_s)])
     begins, ends = (np.log(np.clip(chances[:, column], UNSURE, 1)) for column in (1, 2))
-    best = np.zeros(count + 1)
-    source: list[int | None] = [None] * (count + 1)
-    opened: list[tuple[float, int]] = []
-    for after in range(1, count + 1):
-        first = after - 1 - shortest
-        if first >= 0:
-            value = best[max(0, first - pause)] + begins[first] - inside[first] - COST
-            # Of two openings only the later one matters when it is worth more.
-            while opened and opened[-1][0] <= value:
-                opened.pop()
-            opened.append((float(value), first))
-            while opened[0][1] < after - 1 - longest:
-                opened.pop(0)
-        best[after] = best[after - 1]
-        if opened:
-            value = opened[0][0] + inside[after] + ends[after - 1]
-            if value > best[after]:
-                best[after], source[after] = value, opened[0][1]
-    found: list[FoundRally] = []
-    after = count
-    while after > 0:
-        first = source[after]
-        if first is None:
-            after -= 1
+    fits = pause_fit(step_s)
+    # `ended[after]` is worth the best choice whose last rally ends right before `after`.
+    ended = np.full(count + 1, -np.inf)
+    opening = np.zeros(count, dtype=int)
+    before = np.full(count, -1)
+    long_ago, long_ago_at = -np.inf, -1
+    opened: deque[int] = deque()
+    worth = np.full(count, -np.inf)
+    for first in range(count):
+        # The first rally of a stretch has no pause before it.
+        value, source = 0.0, -1
+        earliest = first - len(fits)
+        if earliest >= 0 and ended[earliest] > long_ago:
+            long_ago, long_ago_at = float(ended[earliest]), earliest
+        recent = ended[max(0, earliest + 1) : first]
+        if len(recent):
+            values = recent + fits[: len(recent)][::-1]
+            at = int(values.argmax())
+            if values[at] > value:
+                value, source = float(values[at]), max(0, earliest + 1) + at
+        if long_ago + fits[-1] > value:
+            value, source = long_ago + float(fits[-1]), long_ago_at
+        before[first] = source
+        worth[first] = value + begins[first] - inside[first] - COST
+        # A rally needs its shortest length before it may end.
+        if (since := first - shortest) < 0:
             continue
+        # Of two openings only the later one matters when it is worth more.
+        while opened and worth[opened[-1]] <= worth[since]:
+            opened.pop()
+        opened.append(since)
+        while opened[0] < first - longest:
+            opened.popleft()
+        opening[first] = opened[0]
+        ended[first + 1] = worth[opened[0]] + inside[first + 1] + ends[first]
+    found: list[FoundRally] = []
+    after = int(ended.argmax())
+    while after > 0 and np.isfinite(ended[after]) and ended[after] > 0:
+        first = int(opening[after - 1])
         found.append(FoundRally(first, after - 1, float(play[first:after].mean())))
-        after = max(0, first - pause)
+        after = int(before[first])
     return found[::-1]
 
 
-def find_play(
-    times: Array,
-    signs: Array,
-    balls: Sequence[tuple[float, float] | None],
-    model: RallyModel | None = None,
-) -> list[FoundRally]:
+def find_play(times: Array, inputs: Array, model: RallyModel | None = None) -> list[FoundRally]:
     """Find the rallies in one unbroken stretch of samples."""
     if not len(times):
         return []
     step = float(np.median(np.diff(times))) if len(times) > 1 else 1.0
-    chances = (model or rally_model()).chances(rally_table(times, signs, balls))
-    return best_rallies(chances, step)
+    reading = (model or rally_model()).read(inputs)
+    found: list[FoundRally] = []
+    for rally in best_rallies(reading.chances, step):
+        begun = times[rally.first]
+        around = (times >= begun - SERVER_BEFORE_S) & (times <= begun + SERVER_AFTER_S)
+        serves = float(reading.left_serves[around].mean())
+        found.append(FoundRally(rally.first, rally.last, rally.confidence, serves))
+    return found

@@ -9,7 +9,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from itertools import batched
+from itertools import batched, pairwise
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -23,7 +23,14 @@ from volleyball_analysis_engine.court.fixed_court import CourtMatch
 from volleyball_analysis_engine.perception.background_reader import BackgroundReader
 
 from .rally_finder import find_play
-from .rally_signs import at_the_end_lines, ball_place, on_marked_court, sample_signs
+from .rally_signs import (
+    SIDE_NAMES,
+    ball_place,
+    on_marked_court,
+    rally_inputs,
+    sample_signs,
+    side_signs,
+)
 from .still_camera import keep_court
 
 LOGGER = logging.getLogger(__name__)
@@ -39,8 +46,8 @@ CONTEXT_SAMPLES = 42
 """Samples that the model sees together, full batches of it."""
 LEAD_US = 1_200_000
 TAIL_US = 900_000
-BEFORE_SERVE_US, AFTER_SERVE_US = 1_500_000, 600_000
-CLEAR_SHARE = 0.3
+CLEAR = 1.0
+"""Log odds. On films the model never saw, 97 of 100 servers so clear were the right ones."""
 Side = Literal["left", "right"]
 Progress = Callable[[float, str], None]
 
@@ -79,8 +86,10 @@ class Observation:
     time_us: int
     signs: tuple[float, ...]
     ball: tuple[float, float] | None = None
-    behind: tuple[float, float] = (0.0, 0.0)
-    """How much somebody behind the left and the right end line looks like the server."""
+    cut: bool = False
+    """The film shows something else than in the sample before."""
+    sides: tuple[float, ...] = (0.0,) * (2 * len(SIDE_NAMES))
+    """How the left and the right side stand."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,18 +103,11 @@ class RallyCandidate:
     """Who serves, told as soon as the rally begins: it decides the point before."""
 
 
-def serving_side(stretch: Sequence[Observation], first: int) -> Side | None:
-    """Tell the side of the server from who stood behind the end lines around the serve."""
-    begun = stretch[first].time_us
-    around = [
-        item.behind
-        for item in stretch
-        if begun - BEFORE_SERVE_US <= item.time_us <= begun + AFTER_SERVE_US
-    ]
-    left, right = (sum(side) for side in zip(*around, strict=True))
-    if abs(left - right) < CLEAR_SHARE * max(left + right, 1.0):
+def serving_side(left_serves: float) -> Side | None:
+    """Tell the side of the server, or nothing when it is not clear."""
+    if abs(left_serves) < CLEAR:
         return None
-    return "left" if left > right else "right"
+    return "left" if left_serves > 0 else "right"
 
 
 def find_rallies(
@@ -121,14 +123,18 @@ def find_rallies(
         stretch, begin = inside[begin:index], index
         lower = max(stretch[0].time_us, found[-1].end_us if found else start_us)
         upper = min(end_us, stretch[-1].time_us + STEP_US)
-        for rally in find_play(
-            np.asarray([item.time_us / 1e6 for item in stretch]),
+        times = np.asarray([item.time_us / 1e6 for item in stretch])
+        inputs = rally_inputs(
+            times,
             np.asarray([item.signs for item in stretch]),
             [item.ball for item in stretch],
-        ):
+            [item.cut for item in stretch],
+            np.asarray([item.sides for item in stretch]),
+        )
+        for rally in find_play(times, inputs):
             first = max(lower, stretch[rally.first].time_us - LEAD_US)
             last = min(upper, stretch[rally.last].time_us + TAIL_US)
-            side = serving_side(stretch, rally.first)
+            side = serving_side(rally.left_serves)
             found.append(RallyCandidate(first, last, rally.confidence, side))
             lower = last
     return found
@@ -194,9 +200,11 @@ class RallyScanner:
         rows = self.runner.sample_frames([item.image for item in frames], fps=RATE_HZ)
         rows = keep_court(rows) if court is None else on_marked_court(rows, court)
         signs = sample_signs(rows, 1 / RATE_HZ)
+        shots = [row["shot"] for row in rows]
+        cuts = [False, *(now != before for before, now in pairwise(shots))]
         return [
-            Observation(frame.time_us, tuple(shown), ball_place(row), at_the_end_lines(row))
-            for frame, shown, row in zip(frames, signs, rows, strict=True)
+            Observation(frame.time_us, tuple(shown), ball_place(row), cut, side_signs(row))
+            for frame, shown, row, cut in zip(frames, signs, rows, cuts, strict=True)
         ]
 
     def has_seen(self, key: str, start_us: int, court: CourtMatch | None = None) -> bool:

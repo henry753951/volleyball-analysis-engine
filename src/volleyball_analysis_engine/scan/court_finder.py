@@ -1,14 +1,15 @@
-"""Look for the court in one moment of the stored media.
+"""Look for the court in stored media.
 
 A person who locks the court of a match starts from what the model sees at the moment on screen.
-The job is a rally scan with another recipe: the same media, the same model, another question.
+Without a person the court of a still camera comes from some minutes of film, see `empty_hall`.
+Both jobs are a rally scan with another recipe: the same media and model, another question.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,17 +19,23 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
 
+from volleyball_analysis_engine.court.empty_hall import empty_hall, find_court
 from volleyball_analysis_engine.court.fixed_court import FixedCourtLibrary, project
 from volleyball_analysis_engine.perception.provider import LANDMARKS, court_matrix
 
-from .scanner import SampleRunner, SourceSegment
+from .scanner import SAMPLE_SIZE, SampleRunner, SourceSegment
 
 RECIPE = "court-find/single-view-v1"
+HALL_RECIPE = "court-find/empty-hall-v1"
 LOOKS = 5
 """Frames that are asked, so that a player on a line in one of them does not decide."""
 SPACING_SECONDS = 0.4
 MAXIMUM_SHIFT = 0.04
 MINIMUM_VOTES = 2
+
+STANDING = frozenset({"stand", "ready", "walk"})
+FEET_IN_VIEW = 0.99
+"""Share of the height of the picture. Below it the feet may be cut off."""
 
 Matrix = NDArray[np.float64]
 
@@ -99,6 +106,43 @@ class CourtFinder:
                 return FoundCourt(view[1] @ view[0].court_to_image, 1.0, "measured")
         return FoundCourt(None, 0.0, "none")
 
+    def find_in_hall(self, segments: Sequence[SourceSegment]) -> FoundCourt:
+        """Return the court of a camera that stands still; one picture of every segment counts."""
+        looks = [image for item in segments if (image := _first_frame(item)) is not None]
+        hall = empty_hall(looks)
+        if hall is None or self.runner is None:
+            return FoundCourt(None, 0.0, "none")
+        rows = self.runner.sample_frames(looks, fps=1 / SPACING_SECONDS)
+        found = find_court(hall, _standing(rows))
+        if found is None:
+            return FoundCourt(None, 0.0, "none")
+        return FoundCourt(found.court_to_image, found.worth, "hall")
+
+
+def _standing(rows: Sequence[Mapping[str, Any]]) -> Matrix:
+    """Middle of the feet, their height and that of the head of everybody who stands upright."""
+    boxes = [
+        person["box"]
+        for row in rows
+        for person in row["people"]
+        if person.get("role") == "player"
+        and person.get("detail") in STANDING
+        and person["box"][1][1] < FEET_IN_VIEW * SAMPLE_SIZE[1]
+    ]
+    people = [((left + right) / 2, bottom, top) for (left, top), (right, bottom) in boxes]
+    return np.asarray(people, np.float64).reshape(-1, 3)
+
+
+def _first_frame(segment: SourceSegment) -> NDArray[np.uint8] | None:
+    capture = cv2.VideoCapture(str(segment.path))
+    try:
+        success, image = capture.read()
+    finally:
+        capture.release()
+    if not success:
+        return None
+    return np.asarray(cv2.resize(image, SAMPLE_SIZE, interpolation=cv2.INTER_AREA), np.uint8)
+
 
 def _frames(segment: SourceSegment, at_us: int) -> tuple[list[NDArray[np.uint8]], int]:
     """Read up to five BGR frames and keep the selected index, even at a segment edge."""
@@ -140,7 +184,7 @@ def build_court_artifact(request: RallyScanJobRequest, found: FoundCourt) -> Pro
     body: dict[str, Any] = {
         "schema_version": "1.0.0",
         "provider_job_id": request.provider_job_id,
-        "recipe_namespace": RECIPE,
+        "recipe_namespace": request.recipe_namespace,
         "court_to_image": (
             None
             if found.court_to_image is None

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,21 +16,23 @@ from volleyball_analysis_engine.court.fixed_court import CourtMatch
 from volleyball_analysis_engine.scan import scanner as rally_scan
 from volleyball_analysis_engine.scan.rally_signs import (
     NAMES,
+    SIDE_NAMES,
     at_the_end_lines,
     ball_place,
     on_marked_court,
     sample_signs,
+    side_signs,
 )
 from volleyball_analysis_engine.scan.scanner import (
     RATE_HZ,
     RECIPE,
-    STEP_US,
     Observation,
     RallyCandidate,
     SourceSegment,
     build_rally_scan_artifact,
     find_rallies,
     sample_frames,
+    serving_side,
 )
 
 
@@ -93,7 +94,7 @@ def _film(rallies: list[tuple[int, int]], samples: int) -> list[Observation]:
         rows.append(row)
     signs = sample_signs(rows, 1 / RATE_HZ)
     return [
-        Observation(index * 200_000, tuple(shown), ball_place(row))
+        Observation(index * 200_000, tuple(shown), ball_place(row), sides=side_signs(row))
         for index, (row, shown) in enumerate(zip(rows, signs, strict=True))
     ]
 
@@ -109,23 +110,31 @@ def test_find_rallies_in_capture_time() -> None:
         assert 0 < rally.confidence <= 1
 
 
-def test_who_serves_is_told_by_who_stands_behind_the_end_line() -> None:
-    """The place at the end lines counts around the serve only, and has to be clear."""
-    film = [
-        replace(item, behind=(1.0, 0.0) if item.time_us < 100 * STEP_US else (0.0, 1.0))
-        for item in _film([(60, 100), (170, 200)], 260)
-    ]
-    rallies = find_rallies(film, start_us=0, end_us=260 * STEP_US)
-    assert [rally.serving_side for rally in rallies] == ["left", "right"]
-    unclear = [replace(item, behind=(1.0, 0.9)) for item in film]
-    assert find_rallies(unclear, start_us=0, end_us=260 * STEP_US)[0].serving_side is None
-    server = {"role": "player", "court_xy_m": [9.4, 1.0], "detail": "serve"}
-    others = [
+def test_the_side_of_the_server_has_to_be_clear() -> None:
+    assert [serving_side(odds) for odds in (2.0, -2.0, 0.1)] == ["left", "right", None]
+
+
+def test_a_mirrored_film_has_mirrored_sides() -> None:
+    """Who stands how is told for the left side first, with the server behind the end line."""
+    server: dict[str, Any] = {"role": "player", "court_xy_m": [9.4, 1.0], "detail": "serve"}
+    others: list[dict[str, Any]] = [
         {"role": "player", "court_xy_m": [-8.0, 1.0], "detail": "ready"},
+        {"role": "player", "court_xy_m": [-1.0, -2.0], "detail": "stand"},
         {"role": "coach", "court_xy_m": [-9.5, 1.0], "detail": "stand"},
         {"role": "player", "court_xy_m": None, "detail": "stand"},
     ]
-    assert at_the_end_lines({"people": [server, *others]}) == (0.0, 2.0)
+    people = [server, *others]
+    assert at_the_end_lines({"people": people}) == (0.0, 2.0)
+    signs = side_signs({"people": people})
+    left, right = signs[: len(SIDE_NAMES)], signs[len(SIDE_NAMES) :]
+    assert left == pytest.approx((2 / 6, 1 / 3, 1 / 3, 0.5, 0.5, 0.5, 0.5, 0.0))
+    assert right[SIDE_NAMES.index("server")] == 1.0
+    turned = [
+        {**person, "court_xy_m": place and [-place[0], place[1]]}
+        for person in people
+        for place in [person["court_xy_m"]]
+    ]
+    assert side_signs({"people": turned}) == pytest.approx((*right, *left))
 
 
 def test_nothing_is_found_in_a_pause() -> None:

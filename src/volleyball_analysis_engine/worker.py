@@ -48,8 +48,8 @@ from .perception.provider import PerframeObservationProvider
 from .perception.runner import PerframeRunner
 from .pipeline import AnalysisPipeline
 from .players.jersey_numbers import JerseyNumberFinder
+from .scan.court_finder import HALL_RECIPE, CourtFinder, build_court_artifact
 from .scan.court_finder import RECIPE as COURT_FIND_RECIPE
-from .scan.court_finder import CourtFinder, build_court_artifact
 from .scan.scanner import (
     RECIPE as RALLY_SCAN_RECIPE,
 )
@@ -228,7 +228,7 @@ def provider_work_capabilities(settings: Settings) -> ProviderWorkCapabilities:
                 "result_schema_versions": ["1.0.0"],
                 "accepted_input_artifact_kinds": ["DVR_INIT_SEGMENT", "DVR_MEDIA_SEGMENT"],
                 "produced_artifact_kinds": ["RALLY_SCAN_RESULT"],
-                "model_recipe_namespaces": [RALLY_SCAN_RECIPE, COURT_FIND_RECIPE],
+                "model_recipe_namespaces": [RALLY_SCAN_RECIPE, COURT_FIND_RECIPE, HALL_RECIPE],
                 "hardware": {"accelerator": "CUDA"},
                 "max_concurrency": 1,
             }
@@ -637,7 +637,8 @@ async def run_provider_work_worker(settings: Settings) -> None:
         if request.provider_job_id != context.work.provider_job_id:
             message = "provider rally scan request/job ID mismatch"
             raise ValueError(message)
-        finding = request.recipe_namespace == COURT_FIND_RECIPE
+        in_hall = request.recipe_namespace == HALL_RECIPE
+        finding = in_hall or request.recipe_namespace == COURT_FIND_RECIPE
         if not finding and request.recipe_namespace != RALLY_SCAN_RECIPE:
             message = f"unsupported rally scan recipe {request.recipe_namespace}"
             raise ValueError(message)
@@ -675,7 +676,11 @@ async def run_provider_work_worker(settings: Settings) -> None:
             )
 
         if finding:
-            found = await asyncio.to_thread(court_finder.find, sources, int(request.core_start_us))
+            found = await (
+                asyncio.to_thread(court_finder.find_in_hall, sources)
+                if in_hall
+                else asyncio.to_thread(court_finder.find, sources, int(request.core_start_us))
+            )
             await context.complete(
                 result_schema_version="1.0.0",
                 artifacts=[build_court_artifact(request, found)],

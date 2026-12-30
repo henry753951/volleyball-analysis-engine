@@ -641,13 +641,14 @@ async def run_provider_work_worker(settings: Settings) -> None:
         if not finding and request.recipe_namespace != RALLY_SCAN_RECIPE:
             message = f"unsupported rally scan recipe {request.recipe_namespace}"
             raise ValueError(message)
+        court = marked_court(None if request.court is None else request.court.model_dump())
         await context.report_progress(0.01, "downloading_rally_scan_media")
         init_bytes: dict[str, bytes] = {}
         sources: list[SourceSegment] = []
         for segment in request.segments:
             start_us, end_us = int(segment.capture_start_us), int(segment.capture_end_us)
             key = context.input_artifact(segment.media_artifact_id).sha256
-            if not finding and rally_scanner.has_seen(key, start_us):
+            if not finding and rally_scanner.has_seen(key, start_us, court):
                 sources.append(SourceSegment(None, start_us, end_us, key))
                 continue
             media = await context.download_artifact(
@@ -684,7 +685,7 @@ async def run_provider_work_worker(settings: Settings) -> None:
         # A match that is followed live cannot wait for a whole rally analysis. The scan is small
         # and has its own copy of the model, so both run side by side.
         try:
-            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report)
+            rallies = await asyncio.to_thread(rally_scanner.scan, sources, report, court)
         finally:
             # It is still for most of a match, and the analysis needs that memory.
             await asyncio.to_thread(scan_runner.rest)

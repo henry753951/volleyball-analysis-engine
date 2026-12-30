@@ -17,6 +17,8 @@ from typing import Any, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from volleyball_analysis_engine.court.fixed_court import CourtMatch, project
+
 Array = NDArray[np.float64]
 Row = Mapping[str, Any]
 WIDTH, HEIGHT = 1280.0, 720.0
@@ -136,6 +138,26 @@ def _sample_signs(row: Row, before: Row | None, step_s: float) -> list[float]:
         sum(item in SIDESTEPS for item in details) / count,
         float(center is not None and bool(tops) and center[1] < min(tops)),
     ]
+
+
+def on_marked_court(rows: Sequence[Row], court: CourtMatch) -> list[Row]:
+    """Put everybody on the court that a person locked, by the feet.
+
+    In a hall whose floor has one colour the model finds the court in one picture of four. Without
+    it nobody stands behind an end line and no side has players, and most rallies are missed.
+    """
+    to_court = np.linalg.inv(court.court_to_image)
+    placed: list[Row] = []
+    for row in rows:
+        people: list[Row] = []
+        for person in row["people"]:
+            (left, _), (right, bottom) = person["box"]
+            foot = np.asarray([[(left + right) / 2 / WIDTH, bottom / HEIGHT]])
+            place = project(to_court, foot)[0] - (NET_M, NET_M / 2)
+            seen = bool(np.isfinite(place).all())
+            people.append({**person, "court_xy_m": place.tolist() if seen else None})
+        placed.append({**row, "people": people, "court_homography": court.court_to_image})
+    return placed
 
 
 def sample_signs(rows: Sequence[Row], step_s: float) -> list[list[float]]:

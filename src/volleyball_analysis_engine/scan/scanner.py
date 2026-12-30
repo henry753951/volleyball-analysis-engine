@@ -19,10 +19,11 @@ from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest, RallyScanResult
 from volleyball_monitoring_ai.provider_callback import ProviderResultArtifact
 
+from volleyball_analysis_engine.court.fixed_court import CourtMatch
 from volleyball_analysis_engine.perception.background_reader import BackgroundReader
 
 from .rally_finder import find_play
-from .rally_signs import at_the_end_lines, ball_place, sample_signs
+from .rally_signs import at_the_end_lines, ball_place, on_marked_court, sample_signs
 
 LOGGER = logging.getLogger(__name__)
 
@@ -169,30 +170,42 @@ def sample_frames(segments: Iterable[SourceSegment]) -> Iterator[Sample]:
             capture.release()
 
 
+SeenKey = tuple[str, int, bytes]
+
+
+def _seen_key(key: str, start_us: int, court: CourtMatch | None) -> SeenKey:
+    """Media that was looked at with another court has to be looked at again."""
+    return key, start_us, b"" if court is None else court.court_to_image.tobytes()
+
+
 class RallyScanner:
     """Scan continuous media with the same host runner as the full analysis."""
 
     def __init__(self, runner: SampleRunner) -> None:
         """Share weights, keeping independent temporal state in each short sample sequence."""
         self.runner = runner
-        self._seen: OrderedDict[tuple[str, int], list[Observation]] = OrderedDict()
+        self._seen: OrderedDict[SeenKey, list[Observation]] = OrderedDict()
 
-    def observe(self, frames: Sequence[Sample]) -> list[Observation]:
+    def observe(
+        self, frames: Sequence[Sample], court: CourtMatch | None = None
+    ) -> list[Observation]:
         """Keep sample times independent of the runner's batch-local frame and shot IDs."""
         rows = self.runner.sample_frames([item.image for item in frames], fps=RATE_HZ)
+        if court is not None:
+            rows = on_marked_court(rows, court)
         signs = sample_signs(rows, 1 / RATE_HZ)
         return [
             Observation(frame.time_us, tuple(shown), ball_place(row), at_the_end_lines(row))
             for frame, shown, row in zip(frames, signs, rows, strict=True)
         ]
 
-    def has_seen(self, key: str, start_us: int) -> bool:
+    def has_seen(self, key: str, start_us: int, court: CourtMatch | None = None) -> bool:
         """Tell whether this media can be scanned again without its file."""
-        return (key, start_us) in self._seen
+        return _seen_key(key, start_us, court) in self._seen
 
-    def _observations(self, segment: SourceSegment) -> list[Observation]:
+    def _observations(self, segment: SourceSegment, court: CourtMatch | None) -> list[Observation]:
         """Look at a media file once. A match that is followed live asks for it several times."""
-        key = None if segment.key is None else (segment.key, segment.start_us)
+        key = None if segment.key is None else _seen_key(segment.key, segment.start_us, court)
         if key is not None and key in self._seen:
             self._seen.move_to_end(key)
             return self._seen[key]
@@ -200,7 +213,7 @@ class RallyScanner:
         batches = batched(sample_frames([segment]), CONTEXT_SAMPLES)
         with closing(BackgroundReader(batches)) as reader:
             for batch in reader:
-                observations.extend(self.observe(batch))
+                observations.extend(self.observe(batch, court))
         last_us = observations[-1].time_us if observations else segment.start_us
         if segment.end_us - last_us > LOST_END_US:
             LOGGER.warning("%s ends %.1f s early", segment.key, (segment.end_us - last_us) / 1e6)
@@ -212,7 +225,10 @@ class RallyScanner:
         return observations
 
     def scan(
-        self, segments: Sequence[SourceSegment], report: Progress | None = None
+        self,
+        segments: Sequence[SourceSegment],
+        report: Progress | None = None,
+        court: CourtMatch | None = None,
     ) -> list[RallyCandidate]:
         """Scan continuous coverage and return every rally found in it."""
         if not segments:
@@ -220,7 +236,7 @@ class RallyScanner:
         start_us, end_us = segments[0].start_us, segments[-1].end_us
         observations: list[Observation] = []
         for segment in segments:
-            observations.extend(self._observations(segment))
+            observations.extend(self._observations(segment, court))
             if report is not None:
                 done = (segment.end_us - start_us) / (end_us - start_us)
                 report(min(0.95, 0.05 + 0.9 * done), "scanning_rallies")

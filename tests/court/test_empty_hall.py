@@ -17,7 +17,7 @@ from volleyball_analysis_engine.court.empty_hall import (
 )
 
 Array = NDArray[np.float64]
-BASKETBALL = [
+BASKETBALL: list[list[tuple[float, float]]] = [
     [(-5, -3), (23, -3)],
     [(-5, 12), (23, 12)],
     [(-5, -3), (-5, 12)],

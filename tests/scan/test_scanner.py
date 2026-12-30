@@ -116,8 +116,8 @@ def test_the_side_of_the_server_has_to_be_clear() -> None:
 
 def test_a_mirrored_film_has_mirrored_sides() -> None:
     """Who stands how is told for the left side first, with the server behind the end line."""
-    server = {"role": "player", "court_xy_m": [9.4, 1.0], "detail": "serve"}
-    others = [
+    server: dict[str, Any] = {"role": "player", "court_xy_m": [9.4, 1.0], "detail": "serve"}
+    others: list[dict[str, Any]] = [
         {"role": "player", "court_xy_m": [-8.0, 1.0], "detail": "ready"},
         {"role": "player", "court_xy_m": [-1.0, -2.0], "detail": "stand"},
         {"role": "coach", "court_xy_m": [-9.5, 1.0], "detail": "stand"},

@@ -95,7 +95,8 @@ def floor_lines(hall: Image, top: float) -> tuple[Array, NDArray[np.bool_]]:
     lab = cv2.cvtColor(hall, cv2.COLOR_BGR2LAB)
     finder = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
     # A coloured line is not always brighter than the floor.
-    found = [finder.detect(lab[:, :, channel])[0] for channel in range(3)]
+    # The stubs do not say that a floor without any line gives none.
+    found = [cast("Array | None", finder.detect(lab[:, :, channel])[0]) for channel in range(3)]
     pieces = np.concatenate([np.zeros((0, 1, 4)), *(item for item in found if item is not None)])
     pieces = np.asarray(pieces[:, 0], np.float64)
     length = np.hypot(pieces[:, 2] - pieces[:, 0], pieces[:, 3] - pieces[:, 1])
@@ -248,7 +249,7 @@ def _drawn(courts: Array, beside: NDArray[np.bool_], wanted: Array) -> Array:
     """Return the share of the wanted lines that lies on lines of the floor."""
     share, weight = np.zeros(len(courts)), np.zeros(len(courts))
     for first, last in wanted:
-        points = np.linspace(first, last, 60)
+        points: Array = np.linspace(first, last, 60, dtype=np.float64)
         seen = np.einsum("nij,kj->nki", courts, np.column_stack([points, np.ones(60)]))
         x, y = (np.nan_to_num(seen[..., axis] / seen[..., 2], nan=-1.0) for axis in (0, 1))
         inside = (x > 4) & (x < WIDTH - 5) & (y > 4) & (y < HEIGHT - 5) & (seen[..., 2] > 0)  # noqa: PLR2004

@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 from io import BytesIO
-from typing import cast
 
 import numpy as np
 import torch
@@ -84,10 +83,10 @@ class RallyModel:
     def read(self, inputs: Array) -> Reading:
         """Read one unbroken stretch."""
         scaled = np.clip((inputs - self.mean) / self.scale, -CLIP, CLIP).T
-        values = torch.from_numpy(scaled.astype(np.float32))[None]
+        values = torch.tensor(scaled, dtype=torch.float32)[None]
         with torch.inference_mode():
             odds = torch.stack([network(values)[0] for network in self.networks]).mean(0)
-        said = cast("Array", odds.numpy().T.astype(np.float64))
+        said: Array = odds.numpy().T.astype(np.float64)
         return Reading(1.0 / (1.0 + np.exp(-said[:, :3])), said[:, 3])
 
 
@@ -115,7 +114,7 @@ def unpack(data: bytes) -> RallyModel:
             network, start = RallyNetwork(), f"{index}."
             network.load_state_dict(
                 {
-                    name.removeprefix(start): torch.from_numpy(kept[name].astype(np.float32))
+                    name.removeprefix(start): torch.tensor(kept[name], dtype=torch.float32)
                     for name in kept.files
                     if name.startswith(start)
                 }

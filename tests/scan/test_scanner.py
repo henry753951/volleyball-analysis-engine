@@ -13,11 +13,13 @@ import pytest
 from numpy.typing import NDArray
 from volleyball_monitoring_ai import RallyScanJobRequest
 
+from volleyball_analysis_engine.court.fixed_court import CourtMatch
 from volleyball_analysis_engine.scan import scanner as rally_scan
 from volleyball_analysis_engine.scan.rally_signs import (
     NAMES,
     at_the_end_lines,
     ball_place,
+    on_marked_court,
     sample_signs,
 )
 from volleyball_analysis_engine.scan.scanner import (
@@ -216,6 +218,21 @@ def test_unreadable_media_fails_the_job(tmp_path: Path) -> None:
         list(sample_frames([SourceSegment(broken, 0, 1_000_000)]))
 
 
+def test_a_locked_court_tells_who_stands_behind_the_end_line() -> None:
+    """The model saw no court; the person who locked it knows where everybody is."""
+    # 18 by 9 metres in the lower half of the picture, seen from above.
+    court = CourtMatch("marked", np.asarray([[0.04, 0, 0.14], [0, 0.05, 0.5], [0, 0, 1]]), 0)
+    row = _row(None)
+    row["court_homography"] = None
+    row["people"] = [{**row["people"][0], "court_xy_m": None, "box": [[80, 300], [120, 504]]}]
+    placed = on_marked_court([row], court)[0]
+    assert placed["people"][0]["court_xy_m"] == pytest.approx([-10.547, -0.5], abs=0.01)
+    assert row["people"][0]["court_xy_m"] is None
+    assert at_the_end_lines(placed) == (1.0, 0.0)
+    signs = sample_signs([placed], 1 / RATE_HZ)[0]
+    assert signs[NAMES.index("server behind")] == signs[NAMES.index("court")] == 1.0
+
+
 class _Runner:
     def __init__(self) -> None:
         self.batches: list[int] = []
@@ -241,6 +258,8 @@ def test_media_is_looked_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert scanner.scan([SourceSegment(tmp_path / "a", 0, 600_000, "a")]) == []
     assert scanner.has_seen("a", 0)
     assert not scanner.has_seen("a", 600_000)
+    locked = CourtMatch("marked", np.diag([0.05, 0.1, 1.0]), 0)
+    assert not scanner.has_seen("a", 0, locked)
     scanner.scan(
         [
             SourceSegment(None, 0, 600_000, "a"),

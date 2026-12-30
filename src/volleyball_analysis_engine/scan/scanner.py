@@ -24,6 +24,7 @@ from volleyball_analysis_engine.perception.background_reader import BackgroundRe
 
 from .rally_finder import find_play
 from .rally_signs import at_the_end_lines, ball_place, on_marked_court, sample_signs
+from .still_camera import keep_court
 
 LOGGER = logging.getLogger(__name__)
 
@@ -191,8 +192,7 @@ class RallyScanner:
     ) -> list[Observation]:
         """Keep sample times independent of the runner's batch-local frame and shot IDs."""
         rows = self.runner.sample_frames([item.image for item in frames], fps=RATE_HZ)
-        if court is not None:
-            rows = on_marked_court(rows, court)
+        rows = keep_court(rows) if court is None else on_marked_court(rows, court)
         signs = sample_signs(rows, 1 / RATE_HZ)
         return [
             Observation(frame.time_us, tuple(shown), ball_place(row), at_the_end_lines(row))

@@ -11,6 +11,7 @@ from volleyball_monitoring_ai.models import KeyPointInput
 from volleyball_analysis_engine.perception.result import InferenceResult
 
 from .finder import find_touches
+from .play_end import play_ends
 from .signs import TouchSigns
 
 
@@ -46,6 +47,9 @@ def marked_touches(job: AIJobRequest) -> list[TouchMark]:
 def touches_in_film(job: AIJobRequest, seen: InferenceResult) -> list[TouchMark]:
     """Find the touches of a rally that nobody marked."""
     first, last = (int(mark.clip_frame_index) for mark in job.boundaries)
+    over = play_ends(seen.group_activities, seen.fps)
+    if over is not None and over > first:
+        last = min(last, over)
     signs = TouchSigns(
         balls=seen.balls,
         players=seen.players,

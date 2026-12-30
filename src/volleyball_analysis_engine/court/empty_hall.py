@@ -80,7 +80,8 @@ def empty_hall(looks: Sequence[Image]) -> Image | None:
     strong = edges > np.quantile(edges, 0.95)
     typical = edges[strong].mean()
     kept = [float((_edges(look)[strong] > STEADY_EDGE * typical).mean()) for look in looks]
-    return hall if np.median(kept) > STEADY_SHARE else None
+    # A film with cuts shows other views in between, and they have no court of their own here.
+    return hall if np.quantile(kept, 0.1) > STEADY_SHARE else None
 
 
 def _edges(image: Image) -> Array:
